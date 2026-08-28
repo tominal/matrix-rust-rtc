@@ -426,9 +426,29 @@ impl Call {
             Some(http) => http,
             None => reqwest::Client::new(),
         };
+        // Unknown counts as encrypted: this decides whether media goes out in
+        // the clear, so the direction to fail in is the private one. A room
+        // that really is unencrypted resolves to false and the frames go out
+        // plain, which is what MSC4143 requires and what every peer expects.
+        let room_is_encrypted = room
+            .latest_encryption_state()
+            .await
+            .map(|state| state.is_encrypted())
+            .unwrap_or(true);
+        log::info!(
+            "[{room_id}/{}] media frame encryption: {}",
+            options.slot_id,
+            if room_is_encrypted {
+                "on (the room is encrypted)"
+            } else {
+                "off (the room is unencrypted, MSC4143 forbids it here)"
+            },
+        );
+
         let transport = Arc::new(
             LiveKitMediaTransport::new(http, Arc::new(client.clone()), provider)
                 .with_auto_subscribe(options.auto_subscribe)
+                .with_frame_encryption(room_is_encrypted)
                 // The same mapper the core got, so our own identity, the peers'
                 // and the key ring's all agree.
                 .with_identity_mapper(identity_mapper.clone())

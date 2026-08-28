@@ -221,6 +221,29 @@ pub async fn connect_e2ee(
     key_provider: livekit::e2ee::key_provider::KeyProvider,
     auto_subscribe: bool,
 ) -> Result<LiveKitConnection, Error> {
+    connect_with_optional_e2ee(http, config, token_source, Some(key_provider), auto_subscribe).await
+}
+
+/// [`connect_e2ee`] with the encryption made optional.
+///
+/// `None` is not a lesser variant of the same call: it is the required
+/// behaviour in an unencrypted room. MSC4143 forbids RTC encryption there, and
+/// [`matrix_rtc_core::RoomEncryption::Unencrypted`] says so in as many words.
+/// The slot layer already resolves the mechanism to `None` for such a room; a
+/// transport that encrypts anyway leaves every conforming peer decoding
+/// ciphertext as audio.
+///
+/// Everything else is held identical to the encrypting path on purpose. The
+/// plain [`connect`] is not a substitute: it takes no `auto_subscribe` and sets
+/// no `dynacast`, so routing a real call through it would change two unrelated
+/// things on the way past.
+pub async fn connect_with_optional_e2ee(
+    http: &reqwest::Client,
+    config: &LiveKitTransportConfig,
+    token_source: &dyn OpenIdTokenSource,
+    key_provider: Option<livekit::e2ee::key_provider::KeyProvider>,
+    auto_subscribe: bool,
+) -> Result<LiveKitConnection, Error> {
     use livekit::RoomOptions;
     use livekit::e2ee::{E2eeOptions, EncryptionType};
 
@@ -228,7 +251,7 @@ pub async fn connect_e2ee(
 
     // RoomOptions is #[non_exhaustive]; mutate a default instance.
     let mut options = RoomOptions::default();
-    options.encryption = Some(E2eeOptions {
+    options.encryption = key_provider.map(|key_provider| E2eeOptions {
         encryption_type: EncryptionType::Gcm,
         key_provider,
     });

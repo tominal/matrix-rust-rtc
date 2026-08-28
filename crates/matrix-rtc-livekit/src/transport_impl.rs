@@ -68,7 +68,7 @@ use matrix_rtc_media::{
 use crate::identity::pseudonymous_identity;
 use crate::session::LiveKitSession;
 use crate::token::MemberClaims;
-use crate::{LiveKitTransportConfig, TokenEndpoint, connect_e2ee};
+use crate::{LiveKitTransportConfig, TokenEndpoint, connect_with_optional_e2ee};
 
 /// Sample rate remote audio is resampled to before crossing the transport
 /// boundary, matching what the recording helpers in [`crate::media`] use.
@@ -97,6 +97,13 @@ pub struct LiveKitMediaTransport {
     /// Which authorisation-service dialect to speak. MSC4195 `/get_token` by
     /// default.
     token_endpoint: TokenEndpoint,
+    /// Whether to encrypt media frames.
+    ///
+    /// `true` by default, because an unencrypted room is the exception and
+    /// failing closed is the safe direction to fail in. A caller that knows the
+    /// room is unencrypted MUST turn this off: see
+    /// [`Self::with_frame_encryption`].
+    frame_encryption: bool,
 }
 
 impl LiveKitMediaTransport {
@@ -114,7 +121,21 @@ impl LiveKitMediaTransport {
             auto_subscribe: true,
             identity_mapper: Arc::new(pseudonymous_identity),
             token_endpoint: TokenEndpoint::default(),
+            frame_encryption: true,
         }
+    }
+
+    /// Turn media frame encryption off, which an unencrypted room requires.
+    ///
+    /// MSC4143: RTC encryption MUST NOT be used in a room that is not
+    /// encrypted, which is also what
+    /// [`matrix_rtc_core::RoomEncryption::Unencrypted`] documents and what the
+    /// slot layer already resolves. Leaving it on there is not a privacy
+    /// improvement, it is an interoperability break: a conforming peer runs no
+    /// decryptor, so it decodes the ciphertext as audio.
+    pub fn with_frame_encryption(mut self, frame_encryption: bool) -> Self {
+        self.frame_encryption = frame_encryption;
+        self
     }
 
     /// Make every connection of this transport publish-only: remote tracks are
@@ -169,11 +190,11 @@ impl LiveKitMediaTransport {
             },
             token_endpoint: self.token_endpoint,
         };
-        let connection = connect_e2ee(
+        let connection = connect_with_optional_e2ee(
             &self.http,
             &config,
             self.token_source.as_ref(),
-            self.key_provider.clone(),
+            self.frame_encryption.then(|| self.key_provider.clone()),
             self.auto_subscribe,
         )
         .await
