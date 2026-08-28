@@ -43,7 +43,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use livekit::e2ee::key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions};
 use livekit::id::ParticipantIdentity;
-use matrix_rtc_core::{DiscardedKey, EncryptionKeySignalHandler, KeyMaterialSignal};
+use matrix_rtc_core::{
+    DiscardedKey, DistributionFailure, EncryptionKeySignalHandler, KeyMaterialSignal,
+};
 
 /// Largest key ring the native frame cryptor allocates.
 ///
@@ -107,6 +109,13 @@ pub type KeyImportListener = Box<dyn Fn(&ParticipantKey) + Send + Sync>;
 /// Notified when the core refuses a key, so the reason can reach the host.
 pub type KeyDiscardListener = Box<dyn Fn(DiscardedKey) + Send + Sync>;
 
+/// Notified when this session's own key could not be sent to the call.
+///
+/// The other direction from [`KeyDiscardListener`], and the one with no other
+/// symptom: our own frame cryptor keeps working, so nothing downstream can
+/// tell that every peer is decoding our audio as noise.
+pub type KeyDistributionFailureListener = Box<dyn Fn(DistributionFailure) + Send + Sync>;
+
 /// Switches our own outgoing frames to a new key index.
 ///
 /// Installing a key only fills the provider's *ring*; the sender keeps stamping
@@ -134,6 +143,7 @@ pub struct MediaKeyBridge {
     provider: Option<KeyProvider>,
     listener: Arc<Mutex<Option<KeyImportListener>>>,
     discard_listener: Arc<Mutex<Option<KeyDiscardListener>>>,
+    distribution_failure_listener: Arc<Mutex<Option<KeyDistributionFailureListener>>>,
     /// Our own MSC4195 identity and how to re-index our sender; `None` until the
     /// room is connected. See [`LocalKeyIndexHook`].
     local_sender: Arc<Mutex<Option<(String, LocalKeyIndexHook)>>>,
@@ -175,6 +185,15 @@ impl MediaKeyBridge {
             .discard_listener
             .lock()
             .expect("key bridge discard listener mutex poisoned") = Some(listener);
+    }
+
+    /// Register a callback observing this session's own key failing to reach
+    /// the call. Replaces any previous listener.
+    pub fn set_key_distribution_failure_listener(&self, listener: KeyDistributionFailureListener) {
+        *self
+            .distribution_failure_listener
+            .lock()
+            .expect("key bridge distribution failure listener mutex poisoned") = Some(listener);
     }
 
     /// Tell the bridge which identity is ours and how to switch our sender to a
@@ -354,6 +373,17 @@ impl EncryptionKeySignalHandler for MediaKeyBridge {
 
     /// Forwards a refusal straight through: there is nothing to install, and the
     /// reason exists nowhere else once the core has logged it.
+    async fn on_key_distribution_failed(&self, failure: DistributionFailure) {
+        if let Some(listener) = self
+            .distribution_failure_listener
+            .lock()
+            .expect("key bridge distribution failure listener mutex poisoned")
+            .as_ref()
+        {
+            listener(failure);
+        }
+    }
+
     async fn on_key_discarded(&self, discarded: DiscardedKey) {
         if let Some(listener) = self
             .discard_listener

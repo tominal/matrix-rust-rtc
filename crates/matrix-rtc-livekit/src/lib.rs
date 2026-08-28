@@ -60,8 +60,9 @@ pub mod call;
 pub use matrix_rtc_bridge::compat;
 
 pub use keys::{
-    KeyDiscardListener, KeyImportListener, LocalKeyIndexHook, MediaKeyBridge, NATIVE_KEY_RING_MAX,
-    ParticipantKey, msc4195_key_provider, msc4195_key_provider_options,
+    KeyDiscardListener, KeyDistributionFailureListener, KeyImportListener, LocalKeyIndexHook,
+    MediaKeyBridge, NATIVE_KEY_RING_MAX, ParticipantKey, msc4195_key_provider,
+    msc4195_key_provider_options,
 };
 pub use session::{LiveKitConnection, LiveKitSession};
 pub use token::{MemberClaims, SfuToken};
@@ -221,7 +222,14 @@ pub async fn connect_e2ee(
     key_provider: livekit::e2ee::key_provider::KeyProvider,
     auto_subscribe: bool,
 ) -> Result<LiveKitConnection, Error> {
-    connect_with_optional_e2ee(http, config, token_source, Some(key_provider), auto_subscribe).await
+    connect_with_optional_e2ee(
+        http,
+        config,
+        token_source,
+        Some(key_provider),
+        auto_subscribe,
+    )
+    .await
 }
 
 /// [`connect_e2ee`] with the encryption made optional.

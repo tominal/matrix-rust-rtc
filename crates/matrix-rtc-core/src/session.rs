@@ -463,10 +463,16 @@ impl<T: RtcCommandSender + 'static> RtcSession<T> {
         if let Some(encryption_manager) = self.encryption_manager.as_ref()
             && let Err(error) = encryption_manager.on_memberships_update().await
         {
-            log::warn!(
-                "[{}] the join's first key distribution failed: {error:?}",
-                self.log_tag,
-            );
+            // Reported to the host as well as logged, and marked as the join's
+            // own, which is the worse of the two cases: it means nobody in the
+            // call has ever held this session's key, rather than that they are
+            // still holding the last one that worked.
+            encryption_manager
+                .signal_distribution_failure(crate::DistributionFailure {
+                    reason: format!("{error:?}"),
+                    at_join: true,
+                })
+                .await;
         }
 
         log::info!(
