@@ -298,6 +298,41 @@ pub trait EncryptionKeySignalHandler: MaybeSend {
     async fn on_key_discarded(&self, discarded: DiscardedKey) {
         let _ = discarded;
     }
+
+    /// Called when this session's own key could not be sent to the call.
+    ///
+    /// The failure with no other symptom, and the reason this exists. Our own
+    /// frame cryptor is working: it has a key, it encrypts with it, and the
+    /// media layer reports nothing wrong. What failed is the to-device message
+    /// carrying that key to everybody else, so every peer decodes our audio as
+    /// noise while every diagnostic on both sides says the call is healthy.
+    ///
+    /// By far the most common cause is an account whose cross-signing is not
+    /// set up, or a session not verified against it: the SDK's identity-based
+    /// sharing strategy refuses to encrypt to anyone in either case, and the
+    /// refusal arrives here as the error text.
+    ///
+    /// Defaulted to a no-op so existing handlers need not change.
+    async fn on_key_distribution_failed(&self, failure: DistributionFailure) {
+        let _ = failure;
+    }
+}
+
+/// This session's own key failing to reach the rest of the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistributionFailure {
+    /// What went wrong, as the layer that tried to send it put it.
+    ///
+    /// Developer English rather than a sentence for a person: the host decides
+    /// what to say, and the useful thing to pass up is what actually happened.
+    pub reason: String,
+    /// Whether this was the distribution the join itself drives, rather than
+    /// one triggered by somebody arriving or leaving.
+    ///
+    /// Worth telling apart. The first one failing means nobody has ever had
+    /// our key; a later one failing means the people already in the call still
+    /// have the last one that worked.
+    pub at_join: bool,
 }
 
 /// A media key that was received and refused, and why.
@@ -884,11 +919,15 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
         // dropped every time, and the flag stayed latched.
         loop {
             if let Err(error) = self.rollout_outbound_key().await {
-                log::error!(
-                    "[{}/{}] Failed to rollout key: {error:?}",
-                    self.room_id,
-                    self.slot_id,
-                );
+                // Reported rather than only logged. A log line is invisible to
+                // the application, and this is precisely the failure the
+                // application has no other way to notice: everything it can
+                // see about the call is working.
+                self.signal_distribution_failure(DistributionFailure {
+                    reason: format!("{error:?}"),
+                    at_join: false,
+                })
+                .await;
             }
 
             let needs_followup = std::mem::take(&mut *self.need_new_distribution.lock().unwrap());
@@ -1567,6 +1606,29 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
         }
     }
 
+    /// Reports that our own key could not be sent, so the host can say so.
+    ///
+    /// Logged as well as reported, and at `error`, because this is the one
+    /// failure in the whole stack that produces a call which looks perfect and
+    /// carries no audio in one direction.
+    pub(crate) async fn signal_distribution_failure(&self, failure: DistributionFailure) {
+        log::error!(
+            "[{}/{}] this session's media key did not reach the call{}: {}",
+            self.room_id,
+            self.slot_id,
+            if failure.at_join {
+                " (at the join)"
+            } else {
+                ""
+            },
+            failure.reason,
+        );
+
+        if let Some(handler) = &self.signal_handler {
+            handler.clone().on_key_distribution_failed(failure).await;
+        }
+    }
+
     /// Signals our own outbound key to the application layer.
     ///
     /// `use_after_ms` is the MSC4143 `delayBeforeUse` the consumer must observe
@@ -2082,6 +2144,7 @@ mod tests {
     struct RecordingHandler {
         signals: Mutex<Vec<KeyMaterialSignal>>,
         discarded: Mutex<Vec<DiscardedKey>>,
+        undistributed: Mutex<Vec<DistributionFailure>>,
     }
 
     impl RecordingHandler {
@@ -2105,6 +2168,52 @@ mod tests {
         async fn on_key_discarded(&self, discarded: DiscardedKey) {
             self.discarded.lock().unwrap().push(discarded);
         }
+
+        async fn on_key_distribution_failed(&self, failure: DistributionFailure) {
+            self.undistributed.lock().unwrap().push(failure);
+        }
+    }
+
+    /// The failure with no other symptom, and the reason it is reported rather
+    /// than logged.
+    ///
+    /// Our own frame cryptor keeps working when this happens: it has a key and
+    /// it encrypts with it, so every local diagnostic reads healthy while every
+    /// peer decodes our audio as noise. If it does not leave the core, nothing
+    /// downstream can ever say so.
+    #[tokio::test]
+    async fn a_key_that_did_not_reach_the_call_is_reported_rather_than_only_logged() {
+        let mut manager = EncryptionManager::new(
+            Arc::new(NoopCommandSender),
+            USER_ID.to_string(),
+            DEVICE_ID.to_string(),
+            MEMBER_ID.to_string(),
+            ROOM_ID.to_string(),
+            SLOT_ID.to_string(),
+            create_mock_get_memberships(vec![bob_membership()]),
+        );
+        let handler = Arc::new(RecordingHandler::default());
+        manager.set_signal_handler(handler.clone());
+
+        manager
+            .signal_distribution_failure(DistributionFailure {
+                reason: "Encryption failed because cross-signing is not set up".to_owned(),
+                at_join: true,
+            })
+            .await;
+
+        let reported = handler.undistributed.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        assert!(
+            reported[0].reason.contains("cross-signing"),
+            "the reason did not survive: {:?}",
+            reported[0].reason
+        );
+        // The two cases are worth telling apart: the join's own distribution
+        // failing means nobody has ever held this session's key, while a later
+        // one failing leaves everybody already here with the last one that
+        // worked.
+        assert!(reported[0].at_join);
     }
 
     /// Media attaches after the slot is joined, so keys routinely arrive with no

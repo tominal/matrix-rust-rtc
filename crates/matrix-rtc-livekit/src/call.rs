@@ -580,6 +580,13 @@ impl Call {
         bridge.set_key_discard_listener(Box::new(move |discarded| {
             engine_handle.notify_key_discarded(discarded);
         }));
+        // The other direction, and the one with no other symptom: our own key
+        // failing to reach anybody leaves this client's diagnostics reporting
+        // a perfectly healthy call that nobody can hear.
+        let engine_handle = engine.handle();
+        bridge.set_key_distribution_failure_listener(Box::new(move |failure| {
+            engine_handle.notify_key_distribution_failed(failure.reason, failure.at_join);
+        }));
 
         // Re-signal every key held so far, now that the listener above exists.
         //

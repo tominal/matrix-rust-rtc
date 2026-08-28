@@ -176,6 +176,12 @@ enum ActorMessage {
         key_index: u8,
     },
     KeyDiscarded(DiscardedKey),
+    /// Our own key did not reach the call. See
+    /// [`CallEvent::KeyDistributionFailed`].
+    KeyDistributionFailed {
+        reason: String,
+        at_join: bool,
+    },
     /// A local publication went up; the roster must show it and peers were
     /// already told by the transport.
     LocalPublished {
@@ -237,6 +243,14 @@ impl EngineHandle {
             identity: identity.into(),
             key_index,
         });
+    }
+
+    /// See [`CallEngine::notify_key_distribution_failed`]. No-op once the
+    /// engine is gone.
+    pub fn notify_key_distribution_failed(&self, reason: String, at_join: bool) {
+        let _ = self
+            .messages
+            .send(ActorMessage::KeyDistributionFailed { reason, at_join });
     }
 
     /// See [`CallEngine::notify_key_discarded`]. No-op once the engine is gone.
@@ -378,6 +392,17 @@ impl CallEngine {
     /// well name a member the transport has never seen.
     pub fn notify_key_discarded(&self, report: DiscardedKey) {
         let _ = self.messages.send(ActorMessage::KeyDiscarded(report));
+    }
+
+    /// Report that this session's own key could not be sent to the call, so
+    /// the engine can surface [`CallEvent::KeyDistributionFailed`].
+    ///
+    /// Not keyed by a member at all, unlike every other key report here. This
+    /// is about our own outgoing key and it fails for everybody at once.
+    pub fn notify_key_distribution_failed(&self, reason: String, at_join: bool) {
+        let _ = self
+            .messages
+            .send(ActorMessage::KeyDistributionFailed { reason, at_join });
     }
 
     /// Publish a local track on the own-focus connection (see
@@ -800,6 +825,9 @@ impl Actor {
                     sender_device_id: report.sender_device_id,
                     reason: report.reason,
                 });
+            }
+            ActorMessage::KeyDistributionFailed { reason, at_join } => {
+                self.emit(CallEvent::KeyDistributionFailed { reason, at_join });
             }
             ActorMessage::Publish { options, respond } => {
                 // Local tracks always go to the focus we announced in our
@@ -2526,6 +2554,29 @@ mod tests {
                 sender_user_id: Some("@bob:example.org".to_owned()),
                 sender_device_id: Some("BOBDEV".to_owned()),
                 reason: KeyRejection::NotCrossSigned,
+            }
+        );
+    }
+
+    /// The mirror of the test above, for the direction nothing else reports.
+    ///
+    /// A refused key means somebody else cannot be heard; this means *we*
+    /// cannot, and no local diagnostic notices, because our own frame cryptor
+    /// is encrypting perfectly happily with a key nobody was given.
+    #[tokio::test]
+    async fn our_own_key_failing_to_reach_the_call_surfaces() {
+        let mut fx = fixture();
+
+        fx.engine.notify_key_distribution_failed(
+            "Encryption failed because cross-signing is not set up".to_owned(),
+            true,
+        );
+
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::KeyDistributionFailed {
+                reason: "Encryption failed because cross-signing is not set up".to_owned(),
+                at_join: true,
             }
         );
     }

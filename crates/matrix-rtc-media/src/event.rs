@@ -204,6 +204,26 @@ pub enum CallEvent {
         name: String,
         sound: Option<String>,
     },
+    /// This session's own media key did not reach the rest of the call.
+    ///
+    /// The mirror image of [`KeyDiscarded`](Self::KeyDiscarded), and the more
+    /// dangerous of the two, because nothing else reports it. Our own frame
+    /// cryptor is fine: it has a key and encrypts with it, so every local
+    /// diagnostic says the call is healthy while every peer decodes our audio
+    /// as noise.
+    ///
+    /// Overwhelmingly caused by an account with no cross-signing set up, or a
+    /// session not verified against it. The SDK's identity-based sharing
+    /// strategy refuses to encrypt to anybody in either case, and the refusal
+    /// arrives here as `reason`.
+    KeyDistributionFailed {
+        /// What went wrong, in the words of the layer that tried to send it.
+        reason: String,
+        /// Whether this was the join's own first distribution, meaning nobody
+        /// has ever held this session's key, rather than a later one, meaning
+        /// the people already here still have the last one that worked.
+        at_join: bool,
+    },
     /// A transport-level participant appeared that maps to no signalled
     /// membership. It gets no subscription (and could not be decrypted
     /// anyway); surfaced for diagnostics.

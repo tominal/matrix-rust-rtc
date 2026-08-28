@@ -42,7 +42,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use matrix_rtc_core::{DiscardedKey, EncryptionKeySignalHandler, KeyMaterialSignal, MaybeSend};
+use matrix_rtc_core::{
+    DiscardedKey, DistributionFailure, EncryptionKeySignalHandler, KeyMaterialSignal, MaybeSend,
+};
 
 use crate::rt;
 
@@ -112,6 +114,18 @@ pub type KeyDiscardListener = Box<dyn Fn(DiscardedKey) + Send + Sync>;
 #[cfg(target_arch = "wasm32")]
 pub type KeyDiscardListener = Box<dyn Fn(DiscardedKey)>;
 
+/// Notified when this session's own key could not be sent to the call.
+///
+/// The other direction from [`KeyDiscardListener`], and the one with no other
+/// symptom: our own frame cryptor keeps working, so nothing downstream can
+/// tell that every peer is decoding our audio as noise.
+#[cfg(not(target_arch = "wasm32"))]
+pub type KeyDistributionFailureListener = Box<dyn Fn(DistributionFailure) + Send + Sync>;
+/// Notified when this session's own key could not be sent to the call. See the
+/// non-wasm alias for the full contract.
+#[cfg(target_arch = "wasm32")]
+pub type KeyDistributionFailureListener = Box<dyn Fn(DistributionFailure)>;
+
 /// Notified when a key's MSC4143 `delayBeforeUse` has elapsed and it has been
 /// installed — the moment our own rotation actually takes over.
 ///
@@ -163,6 +177,7 @@ pub struct MediaKeyHandler {
     ring: Option<Arc<dyn FrameKeyRing>>,
     listener: Arc<Mutex<Option<KeyImportListener>>>,
     discard_listener: Arc<Mutex<Option<KeyDiscardListener>>>,
+    distribution_failure_listener: Arc<Mutex<Option<KeyDistributionFailureListener>>>,
     /// Told when a delayed key has come into use (see [`SwitchCompleteListener`]).
     switch_listener: Arc<Mutex<Option<SwitchCompleteListener>>>,
     /// Our own transport identity and how to re-index our sender; `None` until
@@ -202,6 +217,15 @@ impl MediaKeyHandler {
             .discard_listener
             .lock()
             .expect("key handler discard listener mutex poisoned") = Some(listener);
+    }
+
+    /// Register a callback observing this session's own key failing to reach
+    /// the call. Replaces any previous listener.
+    pub fn set_key_distribution_failure_listener(&self, listener: KeyDistributionFailureListener) {
+        *self
+            .distribution_failure_listener
+            .lock()
+            .expect("key handler distribution failure listener mutex poisoned") = Some(listener);
     }
 
     /// Register a callback for the end of a key's `delayBeforeUse` window (see
@@ -416,6 +440,19 @@ impl EncryptionKeySignalHandler for MediaKeyHandler {
             .as_ref()
         {
             listener(discarded);
+        }
+    }
+
+    /// Forwards the opposite failure the same way, and for a stronger reason:
+    /// nothing else in the stack can tell that this happened at all.
+    async fn on_key_distribution_failed(&self, failure: DistributionFailure) {
+        if let Some(listener) = self
+            .distribution_failure_listener
+            .lock()
+            .expect("key handler distribution failure listener mutex poisoned")
+            .as_ref()
+        {
+            listener(failure);
         }
     }
 }
