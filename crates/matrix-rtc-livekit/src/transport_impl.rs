@@ -617,6 +617,14 @@ async fn translate_room_events(
                     identity: participant.identity().to_string(),
                     kind,
                     track: Arc::new(LiveKitRemoteTrack { kind, track }),
+                    // Asked here rather than waited for. `TrackMuted` fires on
+                    // a change, and somebody who was already muted when we
+                    // subscribed never changes anything: the publication is
+                    // created from the participant update with the flag
+                    // already set, so no event follows and a roster built from
+                    // events alone shows them live for as long as they stay
+                    // muted.
+                    muted: publication.is_muted(),
                 })
             }
             RoomEvent::TrackUnsubscribed {

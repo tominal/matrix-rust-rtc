@@ -100,7 +100,7 @@ type TrackMap = Arc<Mutex<HashMap<(String, MediaStreamKind), Arc<dyn RemoteTrack
 
 /// Tracks whose transport identity has no membership yet, buffered per
 /// identity until the membership lands.
-type PendingTracks = HashMap<String, Vec<(MediaStreamKind, Arc<dyn RemoteTrackHandle>)>>;
+type PendingTracks = HashMap<String, Vec<(MediaStreamKind, Arc<dyn RemoteTrackHandle>, bool)>>;
 
 /// What [`MediaTransport::connect`] resolves to, as carried in the mailbox.
 type ConnectOutcome = Result<
@@ -1160,16 +1160,20 @@ impl Actor {
                 identity,
                 kind,
                 track,
+                muted,
             } => match self.identity_map.get(&identity).cloned() {
-                Some(member_id) => self.add_stream(&member_id, kind, track),
+                Some(member_id) => self.add_stream(&member_id, kind, track, muted),
                 None => {
                     log::debug!(
                         "buffering {kind:?} track of unknown identity {identity} on {connection_key}"
                     );
+                    // The mute is buffered with it. It is the state at the
+                    // moment of arrival, and a membership that lands a second
+                    // later does not make the publisher any less muted.
                     self.pending_tracks
                         .entry(identity)
                         .or_default()
-                        .push((kind, track));
+                        .push((kind, track, muted));
                 }
             },
             ConnectionEvent::TrackRemoved { identity, kind } => {
@@ -1177,7 +1181,7 @@ impl Actor {
                     Some(member_id) => self.remove_stream(&member_id, kind),
                     None => {
                         if let Some(pending) = self.pending_tracks.get_mut(&identity) {
-                            pending.retain(|(pending_kind, _)| *pending_kind != kind);
+                            pending.retain(|(pending_kind, ..)| *pending_kind != kind);
                         }
                     }
                 }
@@ -1337,8 +1341,8 @@ impl Actor {
                     pending.len(),
                     member.member_id,
                 );
-                for (kind, track) in pending {
-                    self.add_stream(&member.member_id.clone(), kind, track);
+                for (kind, track, muted) in pending {
+                    self.add_stream(&member.member_id.clone(), kind, track, muted);
                 }
             }
             for key_index in self.pending_keys.remove(&identity).unwrap_or_default() {
@@ -1435,6 +1439,7 @@ impl Actor {
         member_id: &str,
         kind: MediaStreamKind,
         track: Arc<dyn RemoteTrackHandle>,
+        muted: bool,
     ) {
         self.tracks
             .lock()
@@ -1449,11 +1454,21 @@ impl Actor {
             // handle above is refreshed, but it is not a new stream.
             return;
         }
-        participant.streams.push(StreamState { kind, muted: false });
+        participant.streams.push(StreamState { kind, muted });
         self.emit(CallEvent::StreamStarted {
             member_id: member_id.to_owned(),
             kind,
         });
+        // After the start rather than instead of it, and only when it is true.
+        // A host that keeps its own picture from the event stream rather than
+        // from the roster snapshot would otherwise never be told: `StreamMuted`
+        // is only ever emitted on a transition, and arriving muted is not one.
+        if muted {
+            self.emit(CallEvent::StreamMuted {
+                member_id: member_id.to_owned(),
+                kind,
+            });
+        }
         self.publish_roster();
 
         // A fresh subscription starts with server-default settings; push the
@@ -1972,6 +1987,7 @@ mod tests {
                 identity: "id-bob".to_owned(),
                 kind: MediaStreamKind::Microphone,
                 track: Arc::new(FakeTrack::new(MediaStreamKind::Microphone)),
+                muted: false,
             })
             .unwrap();
 
@@ -2026,6 +2042,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stream_that_arrives_muted_is_muted_from_the_start() {
+        // Somebody who joined with their microphone already off. LiveKit
+        // creates the publication with the flag already set and fires no
+        // `TrackMuted`, because nothing changed, so a roster that waits for one
+        // draws them live for as long as they stay quiet. Which is the whole
+        // time.
+        let mut fx = fixture();
+        fx.memberships
+            .send(vec![member("bob", "@bob:example.org")])
+            .unwrap();
+        let _ = next_event(&mut fx.events).await; // ParticipantJoined
+
+        let connection = adopt(&fx);
+        connection
+            .send(ConnectionEvent::TrackAdded {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+                track: Arc::new(FakeTrack::new(MediaStreamKind::Microphone)),
+                muted: true,
+            })
+            .unwrap();
+
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::StreamStarted {
+                member_id: "bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+            }
+        );
+        // Said as well as recorded, for a host that keeps its own picture from
+        // the events rather than from the roster snapshot.
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::StreamMuted {
+                member_id: "bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+            }
+        );
+
+        wait_until(|| {
+            fx.engine
+                .participants()
+                .iter()
+                .any(|participant| participant.streams.iter().any(|stream| stream.muted))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_buffered_stream_remembers_it_arrived_muted() {
+        // The same fact down the other path. A track whose identity has no
+        // membership yet waits in `pending_tracks`, and the mute has to wait
+        // with it: the membership landing a second later does not make the
+        // publisher any less muted, and this is the ordering a call with
+        // Element Call in it actually produces.
+        let fx = fixture();
+        let connection = adopt(&fx);
+
+        connection
+            .send(ConnectionEvent::TrackAdded {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+                track: Arc::new(FakeTrack::new(MediaStreamKind::Microphone)),
+                muted: true,
+            })
+            .unwrap();
+
+        fx.memberships
+            .send(vec![member("bob", "@bob:example.org")])
+            .unwrap();
+
+        wait_until(|| {
+            fx.engine
+                .participants()
+                .iter()
+                .any(|participant| participant.streams.iter().any(|stream| stream.muted))
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn early_media_waits_for_its_membership() {
         let mut fx = fixture();
         let connection = adopt(&fx);
@@ -2036,6 +2133,7 @@ mod tests {
                 identity: "id-bob".to_owned(),
                 kind: MediaStreamKind::Camera,
                 track: Arc::new(FakeTrack::new(MediaStreamKind::Camera)),
+                muted: false,
             })
             .unwrap();
         fx.engine.notify_key_imported("id-bob", 3);
@@ -2391,6 +2489,7 @@ mod tests {
                     kind: MediaStreamKind::Microphone,
                     stats: Some(reported.clone()),
                 }),
+                muted: false,
             })
             .unwrap();
         let _ = next_event(&mut fx.events).await; // StreamStarted
@@ -2439,6 +2538,7 @@ mod tests {
                 kind: MediaStreamKind::Microphone,
                 // `FakeTrack::new` leaves the trait default in place.
                 track: Arc::new(FakeTrack::new(MediaStreamKind::Microphone)),
+                muted: false,
             })
             .unwrap();
         let _ = next_event(&mut fx.events).await;
@@ -2465,6 +2565,7 @@ mod tests {
                 identity: "id-bob".to_owned(),
                 kind: MediaStreamKind::Microphone,
                 track: Arc::new(FakeTrack::new(MediaStreamKind::Microphone)),
+                muted: false,
             })
             .unwrap();
         let _ = next_event(&mut fx.events).await; // StreamStarted
@@ -2547,6 +2648,7 @@ mod tests {
                 identity: "id-bob".to_owned(),
                 kind: MediaStreamKind::Microphone,
                 track: Arc::new(FakeTrack::new(MediaStreamKind::Microphone)),
+                muted: false,
             })
             .unwrap();
         assert_eq!(
@@ -2588,6 +2690,7 @@ mod tests {
                 identity: "id-bob".to_owned(),
                 kind: MediaStreamKind::Microphone,
                 track: Arc::new(FakeTrack::new(MediaStreamKind::Microphone)),
+                muted: false,
             })
             .unwrap();
         let _ = next_event(&mut fx.events).await; // StreamStarted
@@ -2863,6 +2966,7 @@ mod tests {
                 identity: "id-bob".to_owned(),
                 kind: MediaStreamKind::Camera,
                 track: Arc::new(FakeTrack::new(MediaStreamKind::Camera)),
+                muted: false,
             })
             .unwrap();
         wait_until(|| fx.state.applied.lock().unwrap().len() == 2).await;

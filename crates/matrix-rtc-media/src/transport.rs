@@ -140,6 +140,16 @@ pub enum ConnectionEvent {
         identity: String,
         kind: MediaStreamKind,
         track: Arc<dyn RemoteTrackHandle>,
+        /// Whether the publisher already had this stream muted when we
+        /// subscribed to it.
+        ///
+        /// Carried on the arrival rather than left to [`Self::TrackMuted`],
+        /// because that one is a *transition* and somebody who joined muted
+        /// never made it. Without this the roster starts every arrival
+        /// unmuted, and a person who joined with their microphone off is drawn
+        /// live until the moment they turn it on, which is the one moment the
+        /// icon was supposed to warn them about.
+        muted: bool,
     },
     TrackRemoved {
         identity: String,
@@ -183,10 +193,16 @@ impl fmt::Debug for ConnectionEvent {
                 .debug_struct("RemoteLeft")
                 .field("identity", identity)
                 .finish(),
-            Self::TrackAdded { identity, kind, .. } => f
+            Self::TrackAdded {
+                identity,
+                kind,
+                muted,
+                ..
+            } => f
                 .debug_struct("TrackAdded")
                 .field("identity", identity)
                 .field("kind", kind)
+                .field("muted", muted)
                 .finish_non_exhaustive(),
             Self::TrackRemoved { identity, kind } => f
                 .debug_struct("TrackRemoved")
