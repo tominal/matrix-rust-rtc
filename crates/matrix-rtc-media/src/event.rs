@@ -203,6 +203,18 @@ pub enum CallEvent {
         /// the people already here still have the last one that worked.
         at_join: bool,
     },
+    /// This session's own media key is reaching the call again.
+    ///
+    /// Only after [`KeyDistributionFailed`](Self::KeyDistributionFailed), never
+    /// on an ordinary rollout, so a healthy call is silent rather than saying
+    /// so once per arrival.
+    ///
+    /// Without it there is no way down from that notice. The failure is a fact
+    /// about one rollout and every later one is invisible, so a warning about
+    /// a call somebody has since fixed, by verifying the session or by the
+    /// unreachable peer leaving, stays on screen for the rest of it and
+    /// teaches them to ignore the next one.
+    KeyDistributionRecovered,
     /// A transport-level participant appeared that maps to no signalled
     /// membership. It gets no subscription (and could not be decrypted
     /// anyway); surfaced for diagnostics.

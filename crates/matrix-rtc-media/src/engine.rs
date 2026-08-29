@@ -167,6 +167,8 @@ enum ActorMessage {
     },
     KeyDiscarded(DiscardedKey),
     /// Our own key did not reach the call. See
+    /// [`CallEvent::KeyDistributionRecovered`].
+    KeyDistributionRecovered,
     /// [`CallEvent::KeyDistributionFailed`].
     KeyDistributionFailed {
         reason: String,
@@ -228,6 +230,12 @@ impl EngineHandle {
         let _ = self
             .messages
             .send(ActorMessage::KeyDistributionFailed { reason, at_join });
+    }
+
+    /// See [`CallEngine::notify_key_distribution_recovered`]. No-op once the
+    /// engine is gone.
+    pub fn notify_key_distribution_recovered(&self) {
+        let _ = self.messages.send(ActorMessage::KeyDistributionRecovered);
     }
 
     /// See [`CallEngine::notify_key_discarded`]. No-op once the engine is gone.
@@ -370,6 +378,13 @@ impl CallEngine {
         let _ = self
             .messages
             .send(ActorMessage::KeyDistributionFailed { reason, at_join });
+    }
+
+    /// Report that our own key is reaching the call again, so the engine can
+    /// surface [`CallEvent::KeyDistributionRecovered`] and a host can take the
+    /// notice down.
+    pub fn notify_key_distribution_recovered(&self) {
+        let _ = self.messages.send(ActorMessage::KeyDistributionRecovered);
     }
 
     /// Publish a local track on the own-focus connection (see
@@ -710,6 +725,9 @@ impl Actor {
                     sender_device_id: report.sender_device_id,
                     reason: report.reason,
                 });
+            }
+            ActorMessage::KeyDistributionRecovered => {
+                self.emit(CallEvent::KeyDistributionRecovered);
             }
             ActorMessage::KeyDistributionFailed { reason, at_join } => {
                 self.emit(CallEvent::KeyDistributionFailed { reason, at_join });

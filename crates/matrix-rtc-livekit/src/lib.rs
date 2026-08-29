@@ -60,9 +60,9 @@ pub mod call;
 pub use matrix_rtc_bridge::compat;
 
 pub use keys::{
-    KeyDiscardListener, KeyDistributionFailureListener, KeyImportListener, LocalKeyIndexHook,
-    MediaKeyBridge, NATIVE_KEY_RING_MAX, ParticipantKey, msc4195_key_provider,
-    msc4195_key_provider_options,
+    KeyDiscardListener, KeyDistributionFailureListener, KeyDistributionRecoveryListener,
+    KeyImportListener, LocalKeyIndexHook, MediaKeyBridge, NATIVE_KEY_RING_MAX, ParticipantKey,
+    msc4195_key_provider, msc4195_key_provider_options,
 };
 pub use session::{LiveKitConnection, LiveKitSession};
 pub use token::{MemberClaims, SfuToken};

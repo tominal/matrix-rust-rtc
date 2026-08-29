@@ -231,6 +231,23 @@ pub trait EncryptionKeySignalHandler: Send + Sync {
     async fn on_key_distribution_failed(&self, failure: DistributionFailure) {
         let _ = failure;
     }
+
+    /// Called when a distribution reaches everybody after one did not.
+    ///
+    /// Only on the transition, never on an ordinary success. A host that draws
+    /// [`Self::on_key_distribution_failed`] has put something alarming on
+    /// screen and has no way to take it down: the failure is a fact about one
+    /// rollout, and every later one is invisible to it. So a notice about a
+    /// call somebody has since fixed, by verifying the session or by the
+    /// unreachable peer leaving, stays up for the rest of that call and
+    /// teaches them to ignore the next one.
+    ///
+    /// A rollout with no recipients at all counts. Having nobody to send to is
+    /// not a failure to send, and if the peer we could not reach has left there
+    /// is nobody left to not hear us.
+    ///
+    /// Defaulted to a no-op so existing handlers need not change.
+    async fn on_key_distribution_recovered(&self) {}
 }
 
 /// This session's own key failing to reach the rest of the call.
@@ -385,6 +402,13 @@ pub struct EncryptionManager<T: RtcCommandSender> {
     /// drives the first `on_memberships_update`, so the first rollout is the
     /// join's by construction.
     rolled_out_before: Arc<AtomicBool>,
+    /// Whether the last rollout left somebody without our key.
+    ///
+    /// Kept so that a success can be reported as a *recovery* rather than as
+    /// one more success among many. The host only needs the two transitions;
+    /// an event per healthy rollout would be a per-arrival message saying
+    /// nothing is wrong.
+    distribution_failing: Arc<AtomicBool>,
 }
 
 /// What one key send achieved.
@@ -461,6 +485,7 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
             keys_without_membership: Arc::new(Mutex::new(Vec::new())),
             signalled_key: Arc::new(Mutex::new(None)),
             rolled_out_before: Arc::new(AtomicBool::new(false)),
+            distribution_failing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1042,6 +1067,12 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
                 outbound_key_to_use.key_index,
                 to_distribute_to.len(),
             );
+            // Only on the way back, so a healthy call is silent rather than
+            // announcing itself once per arrival. See
+            // `EncryptionKeySignalHandler::on_key_distribution_recovered`.
+            if self.distribution_failing.swap(false, Ordering::Relaxed) {
+                self.signal_distribution_recovered().await;
+            }
         } else {
             // Reported to the host, not only logged. This is the point at which
             // the failure is known, and it is the only one: the send's own error
@@ -1049,6 +1080,7 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
             // empty `served`, so nothing above here ever sees a `Err`. Leaving
             // it as a log line is what made this failure invisible to every
             // application in the first place.
+            self.distribution_failing.store(true, Ordering::Relaxed);
             self.signal_distribution_failure(DistributionFailure {
                 reason: match &trouble {
                     Some(trouble) => format!(
@@ -1350,6 +1382,25 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
 
         if let Some(handler) = &self.signal_handler {
             handler.clone().on_key_distribution_failed(failure).await;
+        }
+    }
+
+    /// Reports that a distribution reached everybody after one did not.
+    ///
+    /// At `info` rather than `error`, and its own line rather than relying on
+    /// the "distributed key index N" above it: what a person reading a log
+    /// wants to find is the moment the thing that was wrong stopped being
+    /// wrong, and that is not visible in a line that also appears on every
+    /// healthy call.
+    pub(crate) async fn signal_distribution_recovered(&self) {
+        log::info!(
+            "[{}/{}] this session's media key is reaching the call again",
+            self.room_id,
+            self.slot_id,
+        );
+
+        if let Some(handler) = &self.signal_handler {
+            handler.clone().on_key_distribution_recovered().await;
         }
     }
 
@@ -1765,6 +1816,7 @@ impl<T: RtcCommandSender + 'static> Clone for EncryptionManager<T> {
             keys_without_membership: self.keys_without_membership.clone(),
             signalled_key: self.signalled_key.clone(),
             rolled_out_before: self.rolled_out_before.clone(),
+            distribution_failing: self.distribution_failing.clone(),
         }
     }
 }
@@ -1783,6 +1835,7 @@ mod tests {
     use crate::event::EventOrigin;
     use crate::session::JoinedMembership;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     const ROOM_ID: &str = "!room:example.org";
     const SLOT_ID: &str = "m.call#ROOM";
@@ -1841,6 +1894,10 @@ mod tests {
         signals: Mutex<Vec<KeyMaterialSignal>>,
         discarded: Mutex<Vec<DiscardedKey>>,
         undistributed: Mutex<Vec<DistributionFailure>>,
+        /// A count rather than a list, because the event carries nothing. What
+        /// matters is how many times it fired, and the answer on a healthy call
+        /// has to be zero.
+        recoveries: AtomicUsize,
     }
 
     impl RecordingHandler {
@@ -1867,6 +1924,10 @@ mod tests {
 
         async fn on_key_distribution_failed(&self, failure: DistributionFailure) {
             self.undistributed.lock().unwrap().push(failure);
+        }
+
+        async fn on_key_distribution_recovered(&self) {
+            self.recoveries.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1976,6 +2037,159 @@ mod tests {
         ) -> Result<(), CommandError> {
             Ok(())
         }
+    }
+
+    /// A sender that refuses until it is told to stop.
+    ///
+    /// Which is the shape of the case that matters: somebody verifies the
+    /// session in the middle of a call, and from the next rollout on the sends
+    /// work. Nothing else about the call changes.
+    #[derive(Default)]
+    struct RelentingCommandSender {
+        refusing: AtomicBool,
+    }
+
+    impl RelentingCommandSender {
+        fn refusing() -> Self {
+            Self {
+                refusing: AtomicBool::new(true),
+            }
+        }
+
+        fn relent(&self) {
+            self.refusing.store(false, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl RtcCommandSender for RelentingCommandSender {
+        async fn send_sticky_event(
+            &self,
+            _room_id: String,
+            _event_type: String,
+            _content: serde_json::Value,
+            _duration_ms: u64,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+
+        async fn send_delayed_event(
+            &self,
+            _room_id: String,
+            _event_type: String,
+            _content: serde_json::Value,
+            _delay_ms: u64,
+        ) -> Result<String, CommandError> {
+            Ok("mock-event-id".to_owned())
+        }
+
+        async fn restart_delayed_event(
+            &self,
+            _room_id: String,
+            _delay_id: String,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+
+        async fn cancel_delayed_event(
+            &self,
+            _room_id: String,
+            _delay_id: String,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+
+        async fn send_to_device_message(
+            &self,
+            recipients: Vec<ToDeviceRecipient>,
+            _message_type: String,
+            _content: serde_json::Value,
+        ) -> Result<Vec<ToDeviceDelivery>, CommandError> {
+            if self.refusing.load(Ordering::Relaxed) {
+                return Err(CommandError::SendError(
+                    "Encryption failed because your device is not verified".to_owned(),
+                ));
+            }
+            Ok(recipients
+                .into_iter()
+                .map(|recipient| ToDeviceDelivery {
+                    recipient,
+                    error: None,
+                })
+                .collect())
+        }
+
+        async fn send_state_event(
+            &self,
+            _room_id: String,
+            _event_type: String,
+            _state_key: String,
+            _content: serde_json::Value,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+    }
+
+    /// The way back down from the report above, which did not exist.
+    ///
+    /// The failure is a fact about one rollout. Every later one was invisible
+    /// to the host, so a notice about a call somebody had since fixed, by
+    /// verifying the session or by the unreachable peer leaving, stayed on
+    /// screen for the rest of that call.
+    #[tokio::test]
+    async fn a_distribution_that_works_again_is_reported_as_such() {
+        let sender = Arc::new(RelentingCommandSender::refusing());
+        let mut manager = EncryptionManager::new(
+            sender.clone(),
+            USER_ID.to_string(),
+            DEVICE_ID.to_string(),
+            MEMBER_ID.to_string(),
+            ROOM_ID.to_string(),
+            SLOT_ID.to_string(),
+            create_mock_get_memberships(vec![bob_membership()]),
+        );
+        let handler = Arc::new(RecordingHandler::default());
+        manager.set_signal_handler(handler.clone());
+        manager.join().await.unwrap();
+        manager.on_memberships_update().await.unwrap();
+        assert_eq!(
+            handler.recoveries.load(Ordering::Relaxed),
+            0,
+            "nothing has recovered while the sends are still being refused"
+        );
+
+        sender.relent();
+        manager.on_memberships_update().await.unwrap();
+
+        assert_eq!(handler.recoveries.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_never_failed_never_reports_a_recovery() {
+        // The other half, and the reason this is a transition rather than an
+        // event per successful rollout. A host that redrew on every one of
+        // these would be told nothing is wrong once per arrival, for the whole
+        // of every call.
+        let sender = Arc::new(RelentingCommandSender::default());
+        let mut manager = EncryptionManager::new(
+            sender.clone(),
+            USER_ID.to_string(),
+            DEVICE_ID.to_string(),
+            MEMBER_ID.to_string(),
+            ROOM_ID.to_string(),
+            SLOT_ID.to_string(),
+            create_mock_get_memberships(vec![bob_membership()]),
+        );
+        let handler = Arc::new(RecordingHandler::default());
+        manager.set_signal_handler(handler.clone());
+        manager.join().await.unwrap();
+
+        manager.on_memberships_update().await.unwrap();
+        manager.on_memberships_update().await.unwrap();
+
+        assert!(handler.undistributed.lock().unwrap().is_empty());
+        assert_eq!(handler.recoveries.load(Ordering::Relaxed), 0);
     }
 
     /// The regression this whole path exists for, driven end to end rather

@@ -116,6 +116,13 @@ pub type KeyDiscardListener = Box<dyn Fn(DiscardedKey) + Send + Sync>;
 /// tell that every peer is decoding our audio as noise.
 pub type KeyDistributionFailureListener = Box<dyn Fn(DistributionFailure) + Send + Sync>;
 
+/// Notified when our own key reaches the call again after it did not.
+///
+/// Carries nothing, because there is nothing to say beyond the transition: a
+/// host that drew the failure needs to know it can stop drawing it. See
+/// [`EncryptionKeySignalHandler::on_key_distribution_recovered`].
+pub type KeyDistributionRecoveryListener = Box<dyn Fn() + Send + Sync>;
+
 /// Switches our own outgoing frames to a new key index.
 ///
 /// Installing a key only fills the provider's *ring*; the sender keeps stamping
@@ -144,6 +151,7 @@ pub struct MediaKeyBridge {
     listener: Arc<Mutex<Option<KeyImportListener>>>,
     discard_listener: Arc<Mutex<Option<KeyDiscardListener>>>,
     distribution_failure_listener: Arc<Mutex<Option<KeyDistributionFailureListener>>>,
+    distribution_recovery_listener: Arc<Mutex<Option<KeyDistributionRecoveryListener>>>,
     /// Our own MSC4195 identity and how to re-index our sender; `None` until the
     /// room is connected. See [`LocalKeyIndexHook`].
     local_sender: Arc<Mutex<Option<(String, LocalKeyIndexHook)>>>,
@@ -194,6 +202,18 @@ impl MediaKeyBridge {
             .distribution_failure_listener
             .lock()
             .expect("key bridge distribution failure listener mutex poisoned") = Some(listener);
+    }
+
+    /// Register a callback observing our own key reaching the call again after
+    /// it did not. Replaces any previous listener.
+    pub fn set_key_distribution_recovery_listener(
+        &self,
+        listener: KeyDistributionRecoveryListener,
+    ) {
+        *self
+            .distribution_recovery_listener
+            .lock()
+            .expect("key bridge distribution recovery listener mutex poisoned") = Some(listener);
     }
 
     /// Tell the bridge which identity is ours and how to switch our sender to a
@@ -381,6 +401,18 @@ impl EncryptionKeySignalHandler for MediaKeyBridge {
             .as_ref()
         {
             listener(failure);
+        }
+    }
+
+    /// The same, for the transition back. Nothing to install here either.
+    async fn on_key_distribution_recovered(&self) {
+        if let Some(listener) = self
+            .distribution_recovery_listener
+            .lock()
+            .expect("key bridge distribution recovery listener mutex poisoned")
+            .as_ref()
+        {
+            listener();
         }
     }
 
