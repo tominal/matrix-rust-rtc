@@ -1109,6 +1109,49 @@ mod tests {
         );
     }
 
+    /// The same rule where there is no slot to read it off, which is every
+    /// call with a pre-MSC4354 Element Call in it: that generation predates
+    /// `m.rtc.slot` and publishes none, so the negotiation above has nothing to
+    /// negotiate from and the room itself is the only thing left that knows.
+    ///
+    /// Getting this wrong is not merely wasteful. The keys are distributed,
+    /// nothing ever decrypts with them, and every to-device send that fails is
+    /// reported to the host as a key that did not reach the call. A host that
+    /// draws those reports then says nobody can hear you, in a call whose
+    /// frames are going out in the clear and which everybody can hear.
+    #[tokio::test]
+    async fn an_unencrypted_room_turns_key_distribution_off_with_no_slot_at_all() {
+        let sender = Arc::new(crate::commands::MockCommandSender::new());
+        let mut manager = RtcSessionManager::with_command_sender(sender.clone());
+
+        // Deliberately no `on_room_slots_received`: the slot condition stays
+        // `Unsupplied`, which is what that generation leaves it as.
+        manager.on_room_encryption_received(ROOM_ID, false).await;
+
+        join_and_admit_a_peer(&mut manager, true).await;
+
+        assert!(
+            sender.to_device_messages.lock().unwrap().is_empty(),
+            "no keys should be distributed in an unencrypted room"
+        );
+    }
+
+    /// And the other direction, so the rule above cannot be satisfied by simply
+    /// never distributing anything. A room nobody has reported on is
+    /// `Unknown`, not unencrypted, and the caller's own preference stands.
+    #[tokio::test]
+    async fn an_unreported_room_leaves_the_local_preference_alone() {
+        let sender = Arc::new(crate::commands::MockCommandSender::new());
+        let mut manager = RtcSessionManager::with_command_sender(sender.clone());
+
+        join_and_admit_a_peer(&mut manager, true).await;
+
+        assert!(
+            !sender.to_device_messages.lock().unwrap().is_empty(),
+            "keys should still be distributed when nothing has said the room is plain"
+        );
+    }
+
     /// Joins as alice with `local_manage_media_keys` as the caller's own
     /// preference, then lets bob in so a membership change triggers key
     /// distribution (if it is enabled at all).

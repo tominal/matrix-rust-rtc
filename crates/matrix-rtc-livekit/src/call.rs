@@ -424,6 +424,30 @@ impl Call {
         // sticky update can interleave — wire the encryption manager to our
         // bridge and to the MSC4195 pseudonymous-identity derivation, and
         // take the membership snapshot channel the media engine consumes.
+        // Unknown counts as encrypted: this decides whether media goes out in
+        // the clear, so the direction to fail in is the private one. A room
+        // that really is unencrypted resolves to false and the frames go out
+        // plain, which is what MSC4143 requires and what every peer expects.
+        //
+        // Read here rather than beside the transport it configures, because it
+        // has to be known before the join: the encryption manager is started by
+        // `mgr.join` below and starts distributing immediately, so a decision
+        // taken afterwards would arrive one key too late.
+        let room_is_encrypted = room
+            .latest_encryption_state()
+            .await
+            .map(|state| state.is_encrypted())
+            .unwrap_or(true);
+        log::info!(
+            "[{room_id}/{}] media frame encryption: {}",
+            options.slot_id,
+            if room_is_encrypted {
+                "on (the room is encrypted)"
+            } else {
+                "off (the room is unencrypted, MSC4143 forbids it here)"
+            },
+        );
+
         let mut params = JoinSessionParams::new(
             user_id.clone(),
             device_id.clone(),
@@ -440,6 +464,24 @@ impl Call {
         params.reactions = options.reactions.clone();
         let (memberships, raised_hands, reactions) = {
             let mut mgr = manager.lock().await;
+            // Before the join, and that is the whole point of it being here.
+            //
+            // The bridge reports this too, from its room-state feed, but on its
+            // own schedule. The core turns media key management off in an
+            // unencrypted room (MSC4143 forbids RTC encryption there), and it
+            // can only do that at the join, because that is where the
+            // encryption manager is built and started. Learning it a moment
+            // later leaves a call minting and posting keys for a cipher nobody
+            // will run, and reporting every failed to-device send as a key that
+            // did not reach the call: a true statement about a key that does
+            // not matter, which reads to a person as "nobody can hear you" in a
+            // call where everybody can.
+            //
+            // Idempotent, and the same value the bridge would report: both read
+            // `latest_encryption_state`. A second identical report returns
+            // early inside the manager.
+            mgr.on_room_encryption_received(&room_id, room_is_encrypted)
+                .await;
             mgr.join(params).await.map_err(signalling_error)?;
             // The same `Arc` that produced `own_identity` above and that the
             // media transport is given below. One value for all of them, so the
@@ -511,25 +553,6 @@ impl Call {
             Some(http) => http,
             None => reqwest::Client::new(),
         };
-        // Unknown counts as encrypted: this decides whether media goes out in
-        // the clear, so the direction to fail in is the private one. A room
-        // that really is unencrypted resolves to false and the frames go out
-        // plain, which is what MSC4143 requires and what every peer expects.
-        let room_is_encrypted = room
-            .latest_encryption_state()
-            .await
-            .map(|state| state.is_encrypted())
-            .unwrap_or(true);
-        log::info!(
-            "[{room_id}/{}] media frame encryption: {}",
-            options.slot_id,
-            if room_is_encrypted {
-                "on (the room is encrypted)"
-            } else {
-                "off (the room is unencrypted, MSC4143 forbids it here)"
-            },
-        );
-
         let transport = Arc::new(
             LiveKitMediaTransport::new(http, Arc::new(client.clone()), provider)
                 .with_auto_subscribe(options.auto_subscribe)
