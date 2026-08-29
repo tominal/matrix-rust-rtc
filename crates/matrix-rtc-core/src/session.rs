@@ -407,10 +407,25 @@ impl<T: RtcCommandSender + 'static> RtcSession<T> {
         };
 
         let mut encryption_config = params.encryption_config();
-        if let Some(negotiated) = self.negotiated_encryption() {
+        match self.negotiated_encryption() {
             // The slot decides whether RTC data is encrypted; the local flag only
             // applies where no slot state has been supplied to negotiate from.
-            encryption_config.manage_media_keys = negotiated;
+            Some(negotiated) => encryption_config.manage_media_keys = negotiated,
+            // Nothing to negotiate from, but the room still settles it. MSC4143
+            // forbids RTC encryption in an unencrypted room, and a key nobody
+            // will ever decrypt with is not a lesser version of encryption: the
+            // distribution can fail, and a host that reports those failures
+            // then says nobody can hear you about a call carrying plain frames
+            // everybody can hear. Left as `Unknown` where the host has not said,
+            // which keeps the caller's own flag.
+            //
+            // Not hypothetical, and not rare either: the pre-MSC4354 Element
+            // Call generation publishes no `m.rtc.slot` at all, so every call
+            // with one in it lands here.
+            None if self.room_encryption == RoomEncryption::Unencrypted => {
+                encryption_config.manage_media_keys = false;
+            }
+            None => {}
         }
 
         let mut encryption_manager = EncryptionManager::new(
