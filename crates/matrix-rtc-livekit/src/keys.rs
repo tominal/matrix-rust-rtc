@@ -33,8 +33,8 @@ use livekit::id::ParticipantIdentity;
 use matrix_rtc_media::keys::{FrameKeyRing, MediaKeyHandler};
 
 pub use matrix_rtc_media::keys::{
-    KeyDiscardListener, KeyDistributionFailureListener, KeyImportListener, LocalKeyIndexHook,
-    ParticipantKey, SwitchCompleteListener,
+    KeyDiscardListener, KeyDistributionFailureListener, KeyDistributionRecoveryListener,
+    KeyImportListener, LocalKeyIndexHook, ParticipantKey, SwitchCompleteListener,
 };
 
 /// This crate's name for the shared key handler, kept from when the type lived

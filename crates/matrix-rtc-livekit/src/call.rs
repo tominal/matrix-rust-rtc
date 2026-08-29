@@ -610,6 +610,14 @@ impl Call {
         bridge.set_key_distribution_failure_listener(Box::new(move |failure| {
             engine_handle.notify_key_distribution_failed(failure.reason, failure.at_join);
         }));
+        // And the way back down from it. Without this a host that draws the
+        // failure has nothing that could ever take it off the screen: the
+        // failure is a fact about one rollout, and every later one is invisible
+        // to it.
+        let engine_handle = engine.handle();
+        bridge.set_key_distribution_recovery_listener(Box::new(move || {
+            engine_handle.notify_key_distribution_recovered();
+        }));
 
         // Re-signal every key held so far, now that the listener above exists.
         //

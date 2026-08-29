@@ -126,6 +126,18 @@ pub type KeyDistributionFailureListener = Box<dyn Fn(DistributionFailure) + Send
 #[cfg(target_arch = "wasm32")]
 pub type KeyDistributionFailureListener = Box<dyn Fn(DistributionFailure)>;
 
+/// Notified when our own key reaches the call again after it did not.
+///
+/// Carries nothing, because there is nothing to say beyond the transition: a
+/// host that drew the failure needs to know it can stop drawing it. See
+/// [`EncryptionKeySignalHandler::on_key_distribution_recovered`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type KeyDistributionRecoveryListener = Box<dyn Fn() + Send + Sync>;
+/// Notified when our own key reaches the call again after it did not. See the
+/// non-wasm alias for the full contract.
+#[cfg(target_arch = "wasm32")]
+pub type KeyDistributionRecoveryListener = Box<dyn Fn()>;
+
 /// Notified when a key's MSC4143 `delayBeforeUse` has elapsed and it has been
 /// installed — the moment our own rotation actually takes over.
 ///
@@ -178,6 +190,7 @@ pub struct MediaKeyHandler {
     listener: Arc<Mutex<Option<KeyImportListener>>>,
     discard_listener: Arc<Mutex<Option<KeyDiscardListener>>>,
     distribution_failure_listener: Arc<Mutex<Option<KeyDistributionFailureListener>>>,
+    distribution_recovery_listener: Arc<Mutex<Option<KeyDistributionRecoveryListener>>>,
     /// Told when a delayed key has come into use (see [`SwitchCompleteListener`]).
     switch_listener: Arc<Mutex<Option<SwitchCompleteListener>>>,
     /// Our own transport identity and how to re-index our sender; `None` until
@@ -226,6 +239,18 @@ impl MediaKeyHandler {
             .distribution_failure_listener
             .lock()
             .expect("key handler distribution failure listener mutex poisoned") = Some(listener);
+    }
+
+    /// Register a callback observing our own key reaching the call again after
+    /// it did not. Replaces any previous listener.
+    pub fn set_key_distribution_recovery_listener(
+        &self,
+        listener: KeyDistributionRecoveryListener,
+    ) {
+        *self
+            .distribution_recovery_listener
+            .lock()
+            .expect("key handler distribution recovery listener mutex poisoned") = Some(listener);
     }
 
     /// Register a callback for the end of a key's `delayBeforeUse` window (see
@@ -453,6 +478,18 @@ impl EncryptionKeySignalHandler for MediaKeyHandler {
             .as_ref()
         {
             listener(failure);
+        }
+    }
+
+    /// The same, for the transition back. Nothing to install here either.
+    async fn on_key_distribution_recovered(&self) {
+        if let Some(listener) = self
+            .distribution_recovery_listener
+            .lock()
+            .expect("key handler distribution recovery listener mutex poisoned")
+            .as_ref()
+        {
+            listener();
         }
     }
 }
