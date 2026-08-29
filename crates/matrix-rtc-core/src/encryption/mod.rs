@@ -221,6 +221,7 @@
 pub mod types;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 // `std::time::SystemTime::now()` panics on wasm32-unknown-unknown; web-time's
 // is the same API over `Date.now()`.
@@ -479,6 +480,33 @@ pub struct EncryptionManager<T: RtcCommandSender> {
     /// distribute to — so in a solo call every membership update re-signalled the
     /// same index, and each one reached the transport as a fresh key import.
     signalled_key: Arc<Mutex<Option<SignalledKey>>>,
+
+    /// Whether any rollout has been attempted yet.
+    ///
+    /// Only tells the join's own distribution apart from a later one, which is
+    /// the difference between "nobody in this call has ever held our key" and
+    /// "the people already here still have the last one that worked". The join
+    /// drives the first `on_memberships_update`, so the first rollout is the
+    /// join's by construction.
+    rolled_out_before: Arc<AtomicBool>,
+}
+
+/// What one key send achieved.
+///
+/// A struct rather than the bare recipient list it replaces, because the list
+/// alone cannot tell "there was nobody to send to" from "the send was refused
+/// for every one of them". Those are the same empty vector and they mean
+/// opposite things, and the second is the failure this whole path exists to
+/// report.
+#[derive(Debug, Default)]
+struct Distribution {
+    /// The recipients the send actually reached.
+    served: Vec<ParticipantDeviceInfo>,
+    /// Why the rest did not get it, in the words of whatever refused.
+    ///
+    /// `None` when nothing went wrong, which includes having had nobody to
+    /// send to.
+    trouble: Option<String>,
 }
 
 /// A key that has been replaced but is still what we encrypt with, because its
@@ -553,6 +581,7 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
             superseded_key: Arc::new(RwLock::new(None)),
             rotation_due_at: Arc::new(Mutex::new(None)),
             signalled_key: Arc::new(Mutex::new(None)),
+            rolled_out_before: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -919,15 +948,16 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
         // dropped every time, and the flag stayed latched.
         loop {
             if let Err(error) = self.rollout_outbound_key().await {
-                // Reported rather than only logged. A log line is invisible to
-                // the application, and this is precisely the failure the
-                // application has no other way to notice: everything it can
-                // see about the call is working.
-                self.signal_distribution_failure(DistributionFailure {
-                    reason: format!("{error:?}"),
-                    at_join: false,
-                })
-                .await;
+                // Only logged, deliberately. A key that did not reach the call
+                // is reported from inside the rollout, which is where it is
+                // known and where `at_join` is known with it. Reporting here as
+                // well would say it twice for one failure, and this arm cannot
+                // see which rollout it was.
+                log::error!(
+                    "[{}/{}] Failed to rollout key: {error:?}",
+                    self.room_id,
+                    self.slot_id,
+                );
             }
 
             let needs_followup = std::mem::take(&mut *self.need_new_distribution.lock().unwrap());
@@ -953,6 +983,13 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
     /// - If new joiners AND current key is young: Reuse current key (only send to new joiners)
     /// - If new joiners AND current key is old: Rotate key (send to all)
     async fn rollout_outbound_key(&self) -> Result<(), CommandError> {
+        // Read and set together: the join drives the first `on_memberships_update`,
+        // so the first rollout is the join's own and every later one is not.
+        // Taken before any early return so that a rollout with nothing to do
+        // still spends it, which is correct: the join's distribution happened,
+        // it simply had no recipients.
+        let at_join = !self.rolled_out_before.swap(true, Ordering::Relaxed);
+
         let current_memberships = (self.get_memberships.lock().unwrap())();
 
         // Build the list of recipients: every membership but this device's.
@@ -1218,7 +1255,7 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
         // of the call. Recording only the served recipients makes the next
         // rollout see the rest as newly joined and try again.
         let key_b64 = general_purpose::STANDARD.encode(&outbound_key_to_use.key);
-        let served = self
+        let Distribution { served, trouble } = self
             .send_key_to_participants(&key_b64, outbound_key_to_use.key_index, &to_distribute_to)
             .await;
 
@@ -1244,16 +1281,30 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
                 to_distribute_to.len(),
             );
         } else {
-            log::warn!(
-                "[{}/{}] distributed key index {} to {} of {} member(s); not delivered to {:?}, \
-                 who cannot decrypt our media until the next rollout retries them",
-                self.room_id,
-                self.slot_id,
-                outbound_key_to_use.key_index,
-                served.len(),
-                to_distribute_to.len(),
-                unreached,
-            );
+            // Reported to the host, not only logged. This is the point at which
+            // the failure is known, and it is the only one: the send's own error
+            // is caught inside `send_key_to_participants` and turned into an
+            // empty `served`, so nothing above here ever sees a `Err`. Leaving
+            // it as a log line is what made this failure invisible to every
+            // application in the first place.
+            self.signal_distribution_failure(DistributionFailure {
+                reason: match &trouble {
+                    Some(trouble) => format!(
+                        "{} of {} member(s) did not get key index {}: {trouble}",
+                        unreached.len(),
+                        to_distribute_to.len(),
+                        outbound_key_to_use.key_index,
+                    ),
+                    None => format!(
+                        "{} of {} member(s) did not get key index {}",
+                        unreached.len(),
+                        to_distribute_to.len(),
+                        outbound_key_to_use.key_index,
+                    ),
+                },
+                at_join,
+            })
+            .await;
         }
 
         // Whoever has just arrived holds only what this rollout sent them, and what
@@ -1467,9 +1518,9 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
         key_b64: &str,
         index: u8,
         targets: &[ParticipantDeviceInfo],
-    ) -> Vec<ParticipantDeviceInfo> {
+    ) -> Distribution {
         if targets.is_empty() {
-            return Vec::new();
+            return Distribution::default();
         }
 
         // The same content for every recipient: it names *our* member id and key,
@@ -1534,7 +1585,12 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
         }
 
         if recipients.is_empty() {
-            return Vec::new();
+            return Distribution {
+                served: Vec::new(),
+                // Every target was skipped above, and each skip logged why.
+                // Saying so is better than reporting a silence.
+                trouble: Some("no recipient could be addressed".to_owned()),
+            };
         }
 
         let deliveries = match self
@@ -1546,13 +1602,22 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
             Err(error) => {
                 // The batch never left; nobody was served, so nobody is recorded
                 // as holding the key and the next rollout retries all of them.
+                //
+                // This is the branch the cross-signing failure takes. The SDK's
+                // identity-based sharing strategy refuses to encrypt to anybody
+                // when the account has no cross-signing set up, and that refusal
+                // arrives here as one error for the whole batch. Carrying its
+                // text back out is the only way the host ever learns the reason.
                 log::error!(
                     "[{}/{}] could not send key index {index} to any of {} recipient(s): {error}",
                     self.room_id,
                     self.slot_id,
                     addressed.len(),
                 );
-                return Vec::new();
+                return Distribution {
+                    served: Vec::new(),
+                    trouble: Some(error.to_string()),
+                };
             }
         };
 
@@ -1560,7 +1625,11 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
         // implementation is free to reorder or to answer for only some of them,
         // and treating an unanswered recipient as served is the failure this
         // whole shape exists to prevent.
-        addressed
+        // The first reason only, not every one of them. They are a batch of the
+        // same send and in practice say the same thing, and what this feeds is
+        // one sentence for a person rather than a log.
+        let mut trouble = None;
+        let served = addressed
             .into_iter()
             .filter(|target| {
                 let delivered = deliveries.iter().find(|delivery| {
@@ -1570,15 +1639,16 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
                 match delivered {
                     Some(delivery) if delivery.is_sent() => true,
                     Some(delivery) => {
+                        let why = delivery.error.as_deref().unwrap_or("no reason given");
                         log::error!(
-                            "[{}/{}] key index {index} was not delivered to member {} ({}/{}): {}",
+                            "[{}/{}] key index {index} was not delivered to member {} ({}/{}): {why}",
                             self.room_id,
                             self.slot_id,
                             target.member_id,
                             target.user_id,
                             target.device_id,
-                            delivery.error.as_deref().unwrap_or("no reason given"),
                         );
+                        trouble.get_or_insert_with(|| why.to_owned());
                         false
                     }
                     None => {
@@ -1591,11 +1661,14 @@ impl<T: RtcCommandSender + 'static> EncryptionManager<T> {
                             target.user_id,
                             target.device_id,
                         );
+                        trouble.get_or_insert_with(|| "the host reported no outcome".to_owned());
                         false
                     }
                 }
             })
-            .collect()
+            .collect();
+
+        Distribution { served, trouble }
     }
 
     /// Signals a key to the application layer.
@@ -2043,6 +2116,7 @@ impl<T: RtcCommandSender + 'static> Clone for EncryptionManager<T> {
             superseded_key: self.superseded_key.clone(),
             rotation_due_at: self.rotation_due_at.clone(),
             signalled_key: self.signalled_key.clone(),
+            rolled_out_before: self.rolled_out_before.clone(),
         }
     }
 }
@@ -2214,6 +2288,155 @@ mod tests {
         // one failing leaves everybody already here with the last one that
         // worked.
         assert!(reported[0].at_join);
+    }
+
+    /// A sender that refuses every to-device message, the way the SDK does
+    /// when the account has no cross-signing set up.
+    #[derive(Default)]
+    struct RefusingCommandSender;
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl RtcCommandSender for RefusingCommandSender {
+        async fn send_sticky_event(
+            &self,
+            _room_id: String,
+            _event_type: String,
+            _content: serde_json::Value,
+            _duration_ms: u64,
+        ) -> Result<String, CommandError> {
+            Ok("$mock-sticky-event".to_owned())
+        }
+
+        async fn send_delayed_event(
+            &self,
+            _room_id: String,
+            _event_type: String,
+            _content: serde_json::Value,
+            _delay_ms: u64,
+        ) -> Result<String, CommandError> {
+            Ok("mock-event-id".to_owned())
+        }
+
+        async fn restart_delayed_event(
+            &self,
+            _room_id: String,
+            _delay_id: String,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+
+        async fn cancel_delayed_event(
+            &self,
+            _room_id: String,
+            _delay_id: String,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+
+        async fn send_to_device_message(
+            &self,
+            _recipients: Vec<ToDeviceRecipient>,
+            _message_type: String,
+            _content: serde_json::Value,
+        ) -> Result<Vec<ToDeviceDelivery>, CommandError> {
+            Err(CommandError::SendError(
+                "Encryption failed because cross-signing is not set up on your account".to_owned(),
+            ))
+        }
+
+        async fn send_state_event(
+            &self,
+            _room_id: String,
+            _event_type: String,
+            _state_key: String,
+            _content: serde_json::Value,
+        ) -> Result<String, CommandError> {
+            Ok("$mock-state-event".to_owned())
+        }
+
+        async fn send_room_event(
+            &self,
+            _room_id: String,
+            _event_type: String,
+            _content: serde_json::Value,
+        ) -> Result<String, CommandError> {
+            Ok("$mock-room-event".to_owned())
+        }
+
+        async fn redact_event(
+            &self,
+            _room_id: String,
+            _event_id: String,
+            _reason: Option<String>,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+    }
+
+    /// The regression this whole path exists for, driven end to end rather
+    /// than by calling the reporting function directly.
+    ///
+    /// A send that is refused for the entire batch is caught inside
+    /// `send_key_to_participants`, logged, and turned into an empty served
+    /// list. Nothing above it ever sees an `Err`, so a report hung off
+    /// `rollout_outbound_key`'s return value fires for no failure that can
+    /// actually happen, which is exactly what this was before this test.
+    #[tokio::test]
+    async fn a_refused_send_reaches_the_handler_with_the_reason_it_was_refused() {
+        let mut manager = EncryptionManager::new(
+            Arc::new(RefusingCommandSender),
+            USER_ID.to_string(),
+            DEVICE_ID.to_string(),
+            MEMBER_ID.to_string(),
+            ROOM_ID.to_string(),
+            SLOT_ID.to_string(),
+            create_mock_get_memberships(vec![bob_membership()]),
+        );
+        let handler = Arc::new(RecordingHandler::default());
+        manager.set_signal_handler(handler.clone());
+        manager.join().await.unwrap();
+
+        manager.on_memberships_update().await.unwrap();
+
+        let reported = handler.undistributed.lock().unwrap();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(
+            reported[0].reason.contains("cross-signing"),
+            "the reason did not survive: {:?}",
+            reported[0].reason
+        );
+        // The first rollout is the one the join drives, so nobody in this call
+        // has ever held our key. That is the worse of the two cases and the
+        // one a host should say the most about.
+        assert!(reported[0].at_join);
+    }
+
+    /// The second case, and the reason `at_join` is a field rather than
+    /// assumed: somebody arriving later fails differently, because the people
+    /// already in the call still hold the last key that worked.
+    #[tokio::test]
+    async fn a_rollout_after_the_join_is_not_reported_as_the_join_s_own() {
+        let mut manager = EncryptionManager::new(
+            Arc::new(RefusingCommandSender),
+            USER_ID.to_string(),
+            DEVICE_ID.to_string(),
+            MEMBER_ID.to_string(),
+            ROOM_ID.to_string(),
+            SLOT_ID.to_string(),
+            create_mock_get_memberships(vec![bob_membership()]),
+        );
+        let handler = Arc::new(RecordingHandler::default());
+        manager.set_signal_handler(handler.clone());
+        manager.join().await.unwrap();
+        manager.on_memberships_update().await.unwrap();
+
+        manager.on_memberships_update().await.unwrap();
+
+        let reported = handler.undistributed.lock().unwrap();
+        assert!(reported.len() >= 2, "{reported:?}");
+        assert!(reported[0].at_join);
+        assert!(reported.iter().skip(1).all(|failure| !failure.at_join));
     }
 
     /// Media attaches after the slot is joined, so keys routinely arrive with no
