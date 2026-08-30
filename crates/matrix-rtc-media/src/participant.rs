@@ -58,4 +58,12 @@ pub struct Participant {
     pub reachable: bool,
     /// Streams currently published by this participant, in arrival order.
     pub streams: Vec<StreamState>,
+    /// When the transport says this participant joined the call, in
+    /// milliseconds since the Unix epoch.
+    ///
+    /// The transport's own record rather than the moment we noticed, so it is
+    /// still right for people who were already in the call when we arrived.
+    /// `None` until they are seen on the media plane at all, and for
+    /// transports or servers that do not report it.
+    pub joined_at_ms: Option<u64>,
 }

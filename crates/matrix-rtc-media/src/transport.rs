@@ -132,6 +132,9 @@ pub struct SpeakingParticipant {
 pub enum ConnectionEvent {
     RemoteJoined {
         identity: String,
+        /// When the transport says they joined, in milliseconds since the Unix
+        /// epoch. `None` when it does not report one.
+        joined_at_ms: Option<u64>,
     },
     RemoteLeft {
         identity: String,
@@ -210,9 +213,13 @@ pub enum ConnectionEvent {
 impl fmt::Debug for ConnectionEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RemoteJoined { identity } => f
+            Self::RemoteJoined {
+                identity,
+                joined_at_ms,
+            } => f
                 .debug_struct("RemoteJoined")
                 .field("identity", identity)
+                .field("joined_at_ms", joined_at_ms)
                 .finish(),
             Self::RemoteLeft { identity } => f
                 .debug_struct("RemoteLeft")
