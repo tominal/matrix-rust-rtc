@@ -294,6 +294,7 @@ impl CallEngine {
             member_identities: HashMap::new(),
             constraints: HashMap::new(),
             pending_tracks: HashMap::new(),
+            pending_publications: HashMap::new(),
             local_tracks: HashMap::new(),
             encryption_states: HashMap::new(),
             installed_keys: HashMap::new(),
@@ -550,6 +551,12 @@ struct Actor {
     constraints: HashMap<(String, MediaStreamKind), (MediaConstraints, u64)>,
     /// Media that arrived before its membership, flushed when it lands.
     pending_tracks: PendingTracks,
+    /// Publications announced before their membership, flushed when it lands.
+    ///
+    /// Beside `pending_tracks` rather than inside it: an announcement carries
+    /// no handle, and the two arrive independently. A microphone that is
+    /// published but muted produces the first and never the second.
+    pending_publications: HashMap<String, Vec<(MediaStreamKind, bool)>>,
     /// Last frame-encryption state reported per member.
     ///
     /// Only so the log line can name the transition. A bare "is MissingKey"
@@ -1204,6 +1211,33 @@ impl Actor {
                     }
                 }
             }
+            ConnectionEvent::TrackPublished {
+                identity,
+                kind,
+                muted,
+            } => match self.identity_map.get(&identity).cloned() {
+                Some(member_id) => self.announce_stream(&member_id, kind, muted),
+                None => {
+                    log::debug!(
+                        "buffering {kind:?} publication of unknown identity {identity} \
+                         on {connection_key}"
+                    );
+                    self.pending_publications
+                        .entry(identity)
+                        .or_default()
+                        .push((kind, muted));
+                }
+            },
+            ConnectionEvent::TrackUnpublished { identity, kind } => {
+                match self.identity_map.get(&identity).cloned() {
+                    Some(member_id) => self.remove_stream(&member_id, kind),
+                    None => {
+                        if let Some(pending) = self.pending_publications.get_mut(&identity) {
+                            pending.retain(|(pending_kind, _)| *pending_kind != kind);
+                        }
+                    }
+                }
+            }
             ConnectionEvent::TrackMuted { identity, kind } => {
                 self.set_muted(&identity, kind, true);
             }
@@ -1353,6 +1387,19 @@ impl Actor {
                 .insert(member.member_id.clone(), identity.clone());
 
             // Media and keys that arrived before this membership.
+            // Publications before subscriptions, matching the order the
+            // transport delivers them in: the announcement builds the roster
+            // entry and the subscription that follows only refreshes it.
+            if let Some(pending) = self.pending_publications.remove(&identity) {
+                log::debug!(
+                    "flushing {} buffered publication(s) onto member {}",
+                    pending.len(),
+                    member.member_id,
+                );
+                for (kind, muted) in pending {
+                    self.announce_stream(&member.member_id.clone(), kind, muted);
+                }
+            }
             if let Some(pending) = self.pending_tracks.remove(&identity) {
                 log::debug!(
                     "flushing {} buffered track(s) onto member {}",
@@ -1409,6 +1456,7 @@ impl Actor {
         if let Some(identity) = &identity {
             self.pending_keys.remove(identity);
             self.pending_tracks.remove(identity);
+            self.pending_publications.remove(identity);
         }
         self.installed_keys.remove(member_id);
         self.encryption_states.remove(member_id);
@@ -1452,6 +1500,45 @@ impl Actor {
         self.publish_roster();
     }
 
+    /// Put a remote participant's *announcement* of a stream on the roster.
+    ///
+    /// The roster's `streams` answer "what is this person sending", which is a
+    /// different question from "what have we subscribed to", and only
+    /// publications can answer it. Somebody who joined with their microphone
+    /// off publishes no audio track at all, so nothing is ever subscribed and
+    /// a roster fed by subscriptions alone has no entry to mark muted: they
+    /// draw as live right up until they turn the microphone on, which is
+    /// exactly backwards.
+    ///
+    /// No track handle here. One arrives separately if we subscribe, and never
+    /// for media we do not.
+    fn announce_stream(&mut self, member_id: &str, kind: MediaStreamKind, muted: bool) {
+        let Some(participant) = self.roster.iter_mut().find(|p| p.member_id == member_id) else {
+            return;
+        };
+        if participant.streams.iter().any(|stream| stream.kind == kind) {
+            // Already known (re-announced, or a subscription got here first).
+            // Not a new stream, but still the current word on the mute.
+            self.set_member_muted(member_id, kind, muted);
+            return;
+        }
+        participant.streams.push(StreamState { kind, muted });
+        self.emit(CallEvent::StreamStarted {
+            member_id: member_id.to_owned(),
+            kind,
+        });
+        // As in `add_stream`: `StreamMuted` is only ever emitted on a
+        // transition, and arriving muted is not one, so a host that keeps its
+        // own picture from the event stream would otherwise never be told.
+        if muted {
+            self.emit(CallEvent::StreamMuted {
+                member_id: member_id.to_owned(),
+                kind,
+            });
+        }
+        self.publish_roster();
+    }
+
     fn add_stream(
         &mut self,
         member_id: &str,
@@ -1468,8 +1555,17 @@ impl Actor {
             return;
         };
         if participant.streams.iter().any(|stream| stream.kind == kind) {
-            // Same stream re-announced (e.g. events replayed on attach); the
-            // handle above is refreshed, but it is not a new stream.
+            // Already on the roster: normally because the publication was
+            // announced first, sometimes because events were replayed on
+            // attach. The handle above is refreshed and the subscription
+            // carries the newer mute, but it is not a new stream.
+            self.set_member_muted(member_id, kind, muted);
+            // Reached, not skipped. A fresh subscription starts with
+            // server-default settings whether or not the roster already knew
+            // about the stream, and returning early here left the stored
+            // constraints unpushed for every stream that was announced before
+            // it was subscribed, which is now the ordinary case.
+            self.apply_stored_constraints(member_id, kind);
             return;
         }
         participant.streams.push(StreamState { kind, muted });
@@ -1488,10 +1584,15 @@ impl Actor {
             });
         }
         self.publish_roster();
+        self.apply_stored_constraints(member_id, kind);
+    }
 
-        // A fresh subscription starts with server-default settings; push the
-        // stored constraints at it immediately (no debounce — nothing to
-        // coalesce with).
+    /// Push the stored constraints at a stream we have just subscribed to.
+    ///
+    /// A fresh subscription starts with server-default settings, so this runs
+    /// immediately rather than on the debounce: there is nothing to coalesce
+    /// with.
+    fn apply_stored_constraints(&mut self, member_id: &str, kind: MediaStreamKind) {
         if self.constraints.contains_key(&(member_id.to_owned(), kind)) {
             self.apply_constraints_now(member_id, kind);
         }
@@ -2136,6 +2237,189 @@ mod tests {
                 .participants()
                 .iter()
                 .any(|participant| participant.streams.iter().any(|stream| stream.muted))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_publication_nobody_subscribed_to_still_reaches_the_roster() {
+        // The case the mute icon was actually getting wrong. Somebody who
+        // joins from a lobby with the microphone off publishes *no audio track
+        // at all*, so nothing is ever subscribed and no `TrackAdded` follows.
+        // A roster built from subscriptions has no microphone entry for them,
+        // which reads as "not muted", so the one person who needs telling that
+        // their microphone is off is the one person nobody can see it on.
+        let mut fx = fixture();
+        fx.memberships
+            .send(vec![member("bob", "@bob:example.org")])
+            .unwrap();
+        let _ = next_event(&mut fx.events).await; // ParticipantJoined
+
+        let connection = adopt(&fx);
+        connection
+            .send(ConnectionEvent::TrackPublished {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+                muted: true,
+            })
+            .unwrap();
+
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::StreamStarted {
+                member_id: "bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+            }
+        );
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::StreamMuted {
+                member_id: "bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+            }
+        );
+
+        wait_until(|| {
+            fx.engine.participants().iter().any(|participant| {
+                participant
+                    .streams
+                    .iter()
+                    .any(|stream| stream.kind == MediaStreamKind::Microphone && stream.muted)
+            })
+        })
+        .await;
+        // Announced, not subscribed: there is nothing to render.
+        assert!(
+            fx.engine
+                .remote_track("bob", MediaStreamKind::Microphone)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subscription_after_an_announcement_is_the_same_stream() {
+        // The ordinary live ordering: LiveKit announces the publication, then
+        // subscribes to it. Two events, one stream, and a handle at the end.
+        let mut fx = fixture();
+        fx.memberships
+            .send(vec![member("bob", "@bob:example.org")])
+            .unwrap();
+        let _ = next_event(&mut fx.events).await; // ParticipantJoined
+
+        let connection = adopt(&fx);
+        connection
+            .send(ConnectionEvent::TrackPublished {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+                muted: false,
+            })
+            .unwrap();
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::StreamStarted {
+                member_id: "bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+            }
+        );
+
+        connection
+            .send(ConnectionEvent::TrackAdded {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+                track: Arc::new(FakeTrack::new(MediaStreamKind::Microphone)),
+                muted: false,
+            })
+            .unwrap();
+
+        wait_until(|| {
+            fx.engine
+                .remote_track("bob", MediaStreamKind::Microphone)
+                .is_some()
+        })
+        .await;
+        let microphones = fx
+            .engine
+            .participants()
+            .iter()
+            .flat_map(|participant| participant.streams.iter())
+            .filter(|stream| stream.kind == MediaStreamKind::Microphone)
+            .count();
+        assert_eq!(microphones, 1, "the subscription is not a second stream");
+    }
+
+    #[tokio::test]
+    async fn a_buffered_publication_waits_for_its_membership() {
+        // Publications race memberships exactly as tracks do, and lose the
+        // same way. This is the ordering a call with Element Call in it
+        // actually produces.
+        let fx = fixture();
+        let connection = adopt(&fx);
+
+        connection
+            .send(ConnectionEvent::TrackPublished {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::Microphone,
+                muted: true,
+            })
+            .unwrap();
+
+        fx.memberships
+            .send(vec![member("bob", "@bob:example.org")])
+            .unwrap();
+
+        wait_until(|| {
+            fx.engine.participants().iter().any(|participant| {
+                participant
+                    .streams
+                    .iter()
+                    .any(|stream| stream.kind == MediaStreamKind::Microphone && stream.muted)
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unpublishing_takes_the_stream_off_the_roster() {
+        let mut fx = fixture();
+        fx.memberships
+            .send(vec![member("bob", "@bob:example.org")])
+            .unwrap();
+        let _ = next_event(&mut fx.events).await; // ParticipantJoined
+
+        let connection = adopt(&fx);
+        connection
+            .send(ConnectionEvent::TrackPublished {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::Camera,
+                muted: false,
+            })
+            .unwrap();
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::StreamStarted {
+                member_id: "bob".to_owned(),
+                kind: MediaStreamKind::Camera,
+            }
+        );
+
+        connection
+            .send(ConnectionEvent::TrackUnpublished {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::Camera,
+            })
+            .unwrap();
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::StreamStopped {
+                member_id: "bob".to_owned(),
+                kind: MediaStreamKind::Camera,
+            }
+        );
+        wait_until(|| {
+            fx.engine
+                .participants()
+                .iter()
+                .all(|participant| participant.streams.is_empty())
         })
         .await;
     }

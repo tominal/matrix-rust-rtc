@@ -600,98 +600,150 @@ async fn translate_room_events(
     tx: UnboundedSender<ConnectionEvent>,
 ) {
     while let Some(event) = events.recv().await {
-        let translated = match event {
-            RoomEvent::ParticipantConnected(participant) => Some(ConnectionEvent::RemoteJoined {
-                identity: participant.identity().to_string(),
-            }),
-            RoomEvent::ParticipantDisconnected(participant) => Some(ConnectionEvent::RemoteLeft {
-                identity: participant.identity().to_string(),
-            }),
-            RoomEvent::TrackSubscribed {
-                track,
-                publication,
-                participant,
-            } => {
-                let kind = stream_kind(publication.source(), publication.kind());
-                Some(ConnectionEvent::TrackAdded {
-                    identity: participant.identity().to_string(),
-                    kind,
-                    track: Arc::new(LiveKitRemoteTrack { kind, track }),
-                    // Asked here rather than waited for. `TrackMuted` fires on
-                    // a change, and somebody who was already muted when we
-                    // subscribed never changes anything: the publication is
-                    // created from the participant update with the flag
-                    // already set, so no event follows and a roster built from
-                    // events alone shows them live for as long as they stay
-                    // muted.
-                    muted: publication.is_muted(),
-                })
+        for event in translate_room_event(event) {
+            match &event {
+                // High frequency; would drown everything else at `debug`.
+                ConnectionEvent::ActiveSpeakers { .. } => log::trace!("sfu event: {event:?}"),
+                _ => log::debug!("sfu event: {event:?}"),
             }
-            RoomEvent::TrackUnsubscribed {
-                publication,
-                participant,
-                ..
-            } => Some(ConnectionEvent::TrackRemoved {
-                identity: participant.identity().to_string(),
-                kind: stream_kind(publication.source(), publication.kind()),
-            }),
-            RoomEvent::TrackMuted {
-                participant,
-                publication,
-            } => remote_mute_event(&participant, &publication, true),
-            RoomEvent::TrackUnmuted {
-                participant,
-                publication,
-            } => remote_mute_event(&participant, &publication, false),
-            RoomEvent::ActiveSpeakersChanged { speakers } => {
-                Some(ConnectionEvent::ActiveSpeakers {
-                    // `audio_level` comes with the same event; without it a host
-                    // has to meter the PCM itself to answer "how loud".
-                    speakers: speakers
-                        .iter()
-                        .map(|speaker| SpeakingParticipant {
-                            identity: speaker.identity().to_string(),
-                            level: speaker.audio_level(),
-                        })
-                        .collect(),
-                })
+
+            if tx.send(event).is_err() {
+                log::debug!("sfu event stream closed by the engine; stopping the translator");
+                return;
             }
-            RoomEvent::Reconnecting => Some(ConnectionEvent::Reconnecting),
-            RoomEvent::Reconnected => Some(ConnectionEvent::Reconnected),
-            RoomEvent::Disconnected { reason } => Some(ConnectionEvent::Closed {
-                message: format!("{reason:?}"),
-            }),
-            RoomEvent::E2eeStateChanged { participant, state } => {
-                // Media that is subscribed but never decodes is invisible
-                // without this (MissingKey / DecryptionFailed = the key
-                // exchange or identity mapping went wrong for that stream).
-                // Forwarded rather than merely logged: a host cannot build
-                // diagnostics on our log output.
-                encryption_state(state).map(|state| ConnectionEvent::EncryptionStateChanged {
-                    identity: participant.identity().to_string(),
-                    state,
-                })
-            }
-            // Everything else (data, transcriptions, metadata, local echoes
-            // of our own publications, ...) stays LiveKit-internal for now.
-            _ => None,
-        };
-
-        let Some(event) = translated else { continue };
-
-        match &event {
-            // High frequency; would drown everything else at `debug`.
-            ConnectionEvent::ActiveSpeakers { .. } => log::trace!("sfu event: {event:?}"),
-            _ => log::debug!("sfu event: {event:?}"),
-        }
-
-        if tx.send(event).is_err() {
-            log::debug!("sfu event stream closed by the engine; stopping the translator");
-            return;
         }
     }
 
     log::debug!("sfu closed its event stream; stopping the translator");
+}
+
+/// One LiveKit event to zero or more transport-neutral ones.
+///
+/// Not one-to-one because of `Connected`, which is a whole snapshot rather
+/// than a single change; see that arm.
+fn translate_room_event(event: RoomEvent) -> Vec<ConnectionEvent> {
+    match event {
+        RoomEvent::ParticipantConnected(participant) => vec![ConnectionEvent::RemoteJoined {
+            identity: participant.identity().to_string(),
+        }],
+        RoomEvent::ParticipantDisconnected(participant) => vec![ConnectionEvent::RemoteLeft {
+            identity: participant.identity().to_string(),
+        }],
+        RoomEvent::TrackPublished {
+            publication,
+            participant,
+        } => vec![ConnectionEvent::TrackPublished {
+            identity: participant.identity().to_string(),
+            kind: stream_kind(publication.source(), publication.kind()),
+            muted: publication.is_muted(),
+        }],
+        RoomEvent::TrackUnpublished {
+            publication,
+            participant,
+        } => vec![ConnectionEvent::TrackUnpublished {
+            identity: participant.identity().to_string(),
+            kind: stream_kind(publication.source(), publication.kind()),
+        }],
+        RoomEvent::TrackSubscribed {
+            track,
+            publication,
+            participant,
+        } => {
+            let kind = stream_kind(publication.source(), publication.kind());
+            vec![ConnectionEvent::TrackAdded {
+                identity: participant.identity().to_string(),
+                kind,
+                track: Arc::new(LiveKitRemoteTrack { kind, track }),
+                // Asked here rather than waited for. `TrackMuted` fires on
+                // a change, and somebody who was already muted when we
+                // subscribed never changes anything: the publication is
+                // created from the participant update with the flag
+                // already set, so no event follows and a roster built from
+                // events alone shows them live for as long as they stay
+                // muted.
+                muted: publication.is_muted(),
+            }]
+        }
+        RoomEvent::TrackUnsubscribed {
+            publication,
+            participant,
+            ..
+        } => vec![ConnectionEvent::TrackRemoved {
+            identity: participant.identity().to_string(),
+            kind: stream_kind(publication.source(), publication.kind()),
+        }],
+        RoomEvent::TrackMuted {
+            participant,
+            publication,
+        } => vec![remote_mute_event(&participant, &publication, true)],
+        RoomEvent::TrackUnmuted {
+            participant,
+            publication,
+        } => vec![remote_mute_event(&participant, &publication, false)],
+        RoomEvent::ActiveSpeakersChanged { speakers } => {
+            vec![ConnectionEvent::ActiveSpeakers {
+                // `audio_level` comes with the same event; without it a host
+                // has to meter the PCM itself to answer "how loud".
+                speakers: speakers
+                    .iter()
+                    .map(|speaker| SpeakingParticipant {
+                        identity: speaker.identity().to_string(),
+                        level: speaker.audio_level(),
+                    })
+                    .collect(),
+            }]
+        }
+        // The join snapshot: who was already here, and what they were already
+        // publishing. Expanded into the same events their arrival would have
+        // produced, because LiveKit gives us no second chance at them. It
+        // builds those participants and fires their publication callbacks
+        // inside `connect`, walking `other_participants` *before* it registers
+        // this event stream, so every one of those callbacks is dispatched to
+        // nobody. Dropping this event too left anybody already in the call
+        // looking like they had never published anything, which reads on a
+        // roster as "microphone off" for people who are talking, or as
+        // "not muted" for people who are not.
+        RoomEvent::Connected {
+            participants_with_tracks,
+        } => participants_with_tracks
+            .into_iter()
+            .flat_map(|(participant, publications)| {
+                let identity = participant.identity().to_string();
+                std::iter::once(ConnectionEvent::RemoteJoined {
+                    identity: identity.clone(),
+                })
+                .chain(publications.into_iter().map(move |publication| {
+                    ConnectionEvent::TrackPublished {
+                        identity: identity.clone(),
+                        kind: stream_kind(publication.source(), publication.kind()),
+                        muted: publication.is_muted(),
+                    }
+                }))
+            })
+            .collect(),
+        RoomEvent::Reconnecting => vec![ConnectionEvent::Reconnecting],
+        RoomEvent::Reconnected => vec![ConnectionEvent::Reconnected],
+        RoomEvent::Disconnected { reason } => vec![ConnectionEvent::Closed {
+            message: format!("{reason:?}"),
+        }],
+        RoomEvent::E2eeStateChanged { participant, state } => {
+            // Media that is subscribed but never decodes is invisible
+            // without this (MissingKey / DecryptionFailed = the key
+            // exchange or identity mapping went wrong for that stream).
+            // Forwarded rather than merely logged: a host cannot build
+            // diagnostics on our log output.
+            encryption_state(state)
+                .map(|state| ConnectionEvent::EncryptionStateChanged {
+                    identity: participant.identity().to_string(),
+                    state,
+                })
+                .into_iter()
+                .collect()
+        }
+        // Everything else (data, transcriptions, metadata, local echoes
+        // of our own publications, ...) stays LiveKit-internal for now.
+        _ => Vec::new(),
+    }
 }
 
 /// Mute translation, shared by the muted/unmuted arms. Mute events fire for
@@ -701,14 +753,14 @@ fn remote_mute_event(
     participant: &Participant,
     publication: &TrackPublication,
     muted: bool,
-) -> Option<ConnectionEvent> {
+) -> ConnectionEvent {
     let identity = participant.identity().to_string();
     let kind = stream_kind(publication.source(), publication.kind());
-    Some(if muted {
+    if muted {
         ConnectionEvent::TrackMuted { identity, kind }
     } else {
         ConnectionEvent::TrackUnmuted { identity, kind }
-    })
+    }
 }
 
 /// The LiveKit track source a publication of `kind` is announced under

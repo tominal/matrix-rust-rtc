@@ -155,6 +155,31 @@ pub enum ConnectionEvent {
         identity: String,
         kind: MediaStreamKind,
     },
+    /// A remote participant announced a stream, whether or not anything has
+    /// subscribed to it yet.
+    ///
+    /// Separate from [`Self::TrackAdded`] because the two answer different
+    /// questions. `TrackAdded` says "there is media here to render"; this says
+    /// "they are sending this kind of media", and only the second can answer
+    /// "are they muted". Somebody who joined with the microphone off publishes
+    /// no audio track at all, so a roster built from subscriptions alone
+    /// cannot tell them apart from somebody with no microphone, and draws both
+    /// as live.
+    TrackPublished {
+        identity: String,
+        kind: MediaStreamKind,
+        /// Whether the publication was already muted when it was announced.
+        ///
+        /// Asked here for the same reason [`Self::TrackAdded`] asks it:
+        /// [`Self::TrackMuted`] is a transition, and joining muted is not one.
+        muted: bool,
+    },
+    /// A remote participant withdrew a stream. Distinct from
+    /// [`Self::TrackRemoved`], which only says we stopped receiving it.
+    TrackUnpublished {
+        identity: String,
+        kind: MediaStreamKind,
+    },
     TrackMuted {
         identity: String,
         kind: MediaStreamKind,
@@ -206,6 +231,21 @@ impl fmt::Debug for ConnectionEvent {
                 .finish_non_exhaustive(),
             Self::TrackRemoved { identity, kind } => f
                 .debug_struct("TrackRemoved")
+                .field("identity", identity)
+                .field("kind", kind)
+                .finish(),
+            Self::TrackPublished {
+                identity,
+                kind,
+                muted,
+            } => f
+                .debug_struct("TrackPublished")
+                .field("identity", identity)
+                .field("kind", kind)
+                .field("muted", muted)
+                .finish(),
+            Self::TrackUnpublished { identity, kind } => f
+                .debug_struct("TrackUnpublished")
                 .field("identity", identity)
                 .field("kind", kind)
                 .finish(),
