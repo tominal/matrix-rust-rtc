@@ -62,4 +62,12 @@ pub struct Participant {
     /// server's clock), or `None` while it is down. Sort ascending to queue
     /// speakers in the order they asked; see `matrix_rtc_core::reactions`.
     pub hand_raised_at_ms: Option<u64>,
+    /// When the transport says this participant joined the call, in
+    /// milliseconds since the Unix epoch.
+    ///
+    /// The transport's own record rather than the moment we noticed, so it is
+    /// still right for people who were already in the call when we arrived.
+    /// `None` until they are seen on the media plane at all, and for
+    /// transports or servers that do not report it.
+    pub joined_at_ms: Option<u64>,
 }

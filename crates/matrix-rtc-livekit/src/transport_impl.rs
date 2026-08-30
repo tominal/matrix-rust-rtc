@@ -38,8 +38,8 @@ use futures_util::StreamExt;
 use livekit::id::ParticipantIdentity;
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::{
-    LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, RoomEvent,
-    RtcAudioSource, TrackDimension, TrackKind, TrackPublication, TrackSource,
+    LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteParticipant, RemoteTrack,
+    RoomEvent, RtcAudioSource, TrackDimension, TrackKind, TrackPublication, TrackSource,
 };
 use livekit::track::VideoQuality as LkVideoQuality;
 use livekit::webrtc::audio_source::AudioSourceOptions;
@@ -693,6 +693,7 @@ fn translate_room_event(event: RoomEvent) -> Vec<ConnectionEvent> {
     match event {
         RoomEvent::ParticipantConnected(participant) => vec![ConnectionEvent::RemoteJoined {
             identity: participant.identity().to_string(),
+            joined_at_ms: joined_at_ms(&participant),
         }],
         RoomEvent::ParticipantDisconnected(participant) => vec![ConnectionEvent::RemoteLeft {
             identity: participant.identity().to_string(),
@@ -779,6 +780,7 @@ fn translate_room_event(event: RoomEvent) -> Vec<ConnectionEvent> {
                 let identity = participant.identity().to_string();
                 std::iter::once(ConnectionEvent::RemoteJoined {
                     identity: identity.clone(),
+                    joined_at_ms: joined_at_ms(&participant),
                 })
                 .chain(publications.into_iter().map(move |publication| {
                     ConnectionEvent::TrackPublished {
@@ -812,6 +814,18 @@ fn translate_room_event(event: RoomEvent) -> Vec<ConnectionEvent> {
         // of our own publications, ...) stays LiveKit-internal for now.
         _ => Vec::new(),
     }
+}
+
+/// When the SFU says this participant joined, in milliseconds since the Unix
+/// epoch.
+///
+/// `None` for the zero the field carries when the server is too old to set it,
+/// which is otherwise 1970 and would be drawn as a call that has been running
+/// for fifty-five years.
+fn joined_at_ms(participant: &RemoteParticipant) -> Option<u64> {
+    u64::try_from(participant.joined_at())
+        .ok()
+        .filter(|at| *at > 0)
 }
 
 /// Mute translation, shared by the muted/unmuted arms. Mute events fire for

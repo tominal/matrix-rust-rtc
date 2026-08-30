@@ -322,6 +322,7 @@ impl CallEngine {
             constraints: HashMap::new(),
             pending_tracks: HashMap::new(),
             pending_publications: HashMap::new(),
+            arrival_times: HashMap::new(),
             local_tracks: HashMap::new(),
             encryption_states: HashMap::new(),
             installed_keys: HashMap::new(),
@@ -609,6 +610,9 @@ struct Actor {
     constraints: HashMap<(String, MediaStreamKind), (MediaConstraints, u64)>,
     /// Media that arrived before its membership, flushed when it lands.
     pending_tracks: PendingTracks,
+    /// When the transport says each identity joined, kept by identity because
+    /// it is known before the membership it belongs to usually is.
+    arrival_times: HashMap<String, u64>,
     /// Publications announced before their membership, flushed when it lands.
     ///
     /// Beside `pending_tracks` rather than inside it: an announcement carries
@@ -1315,7 +1319,18 @@ impl Actor {
 
     fn handle_connection_event(&mut self, connection_key: &str, event: ConnectionEvent) {
         match event {
-            ConnectionEvent::RemoteJoined { identity } => {
+            ConnectionEvent::RemoteJoined {
+                identity,
+                joined_at_ms,
+            } => {
+                if let Some(joined_at_ms) = joined_at_ms {
+                    self.arrival_times.insert(identity.clone(), joined_at_ms);
+                    // The membership usually lands first, in which case the
+                    // roster entry already exists and is waiting for this.
+                    if let Some(member_id) = self.identity_map.get(&identity).cloned() {
+                        self.set_joined_at(&member_id, joined_at_ms);
+                    }
+                }
                 if !self.identity_map.contains_key(&identity) {
                     // Either their membership is still propagating (buffered
                     // media will flush when it lands) or the participant does
@@ -1525,6 +1540,9 @@ impl Actor {
             reachable,
             streams: Vec::new(),
             hand_raised_at_ms,
+            joined_at_ms: identity
+                .as_ref()
+                .and_then(|identity| self.arrival_times.get(identity).copied()),
         });
         self.emit(CallEvent::ParticipantJoined {
             member_id: member.member_id.clone(),
@@ -1672,6 +1690,7 @@ impl Actor {
             self.pending_keys.remove(identity);
             self.pending_tracks.remove(identity);
             self.pending_publications.remove(identity);
+            self.arrival_times.remove(identity);
         }
         self.installed_keys.remove(member_id);
         self.encryption_states.remove(member_id);
@@ -1712,6 +1731,19 @@ impl Actor {
             member_id: member_id.to_owned(),
             kind,
         });
+        self.publish_roster();
+    }
+
+    /// Record when the transport says a member joined, once we can attribute
+    /// their identity to a membership.
+    fn set_joined_at(&mut self, member_id: &str, joined_at_ms: u64) {
+        let Some(participant) = self.roster.iter_mut().find(|p| p.member_id == member_id) else {
+            return;
+        };
+        if participant.joined_at_ms == Some(joined_at_ms) {
+            return;
+        }
+        participant.joined_at_ms = Some(joined_at_ms);
         self.publish_roster();
     }
 
@@ -2549,6 +2581,63 @@ mod tests {
                 .participants()
                 .iter()
                 .any(|participant| participant.streams.iter().any(|stream| stream.muted))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_transports_join_time_reaches_the_roster_either_way_round() {
+        // Both orderings, because both happen. The membership normally lands
+        // first, but somebody already in the call when we connect arrives on
+        // the media plane before their membership has been resolved.
+        let fx = fixture();
+        let connection = adopt(&fx);
+
+        connection
+            .send(ConnectionEvent::RemoteJoined {
+                identity: "id-bob".to_owned(),
+                joined_at_ms: Some(1_700_000_000_000),
+            })
+            .unwrap();
+        fx.memberships
+            .send(vec![member("bob", "@bob:example.org")])
+            .unwrap();
+
+        wait_until(|| {
+            fx.engine
+                .participants()
+                .iter()
+                .any(|participant| participant.joined_at_ms == Some(1_700_000_000_000))
+        })
+        .await;
+
+        // And now the other way: a second identity that arrives after its
+        // membership is already on the roster.
+        fx.memberships
+            .send(vec![
+                member("bob", "@bob:example.org"),
+                member("carol", "@carol:example.org"),
+            ])
+            .unwrap();
+        wait_until(|| {
+            fx.engine
+                .participants()
+                .iter()
+                .any(|participant| participant.member_id == "carol")
+        })
+        .await;
+
+        connection
+            .send(ConnectionEvent::RemoteJoined {
+                identity: "id-carol".to_owned(),
+                joined_at_ms: Some(1_700_000_060_000),
+            })
+            .unwrap();
+        wait_until(|| {
+            fx.engine
+                .participants()
+                .iter()
+                .any(|participant| participant.joined_at_ms == Some(1_700_000_060_000))
         })
         .await;
     }
