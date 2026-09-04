@@ -896,6 +896,44 @@ mod tests {
         assert!(translate_values(&[("a", 1_000, skewed)], NOW).is_empty());
     }
 
+    /// The other half of `a_refresh_never_moves_created_ts`, for a peer that
+    /// never stamps one.
+    ///
+    /// `created_ts` is what pins a participation across its refreshes, and
+    /// Element Call leaves it out of the first event of a session. Without it
+    /// `joined_at` is the event's own `origin_server_ts`, which is new on every
+    /// re-send, so `membership_ts` moves and key distribution reads a refresh
+    /// as a rejoin and sends the key again.
+    ///
+    /// That is the intended trade and not an oversight. Two state events under
+    /// one member id, no `created_ts` in either, are genuinely indistinguishable
+    /// from a leave and rejoin, and the two mistakes are not equal: a redundant
+    /// key send costs one to-device message, while treating a real rejoin as a
+    /// refresh is the silence this dialect's reused member ids caused in the
+    /// first place. Anybody tempted to suppress the resend here should read
+    /// `ParticipantDeviceInfo::same_join` before doing it.
+    #[test]
+    fn a_restated_membership_with_no_created_ts_reads_as_a_new_join() {
+        let unstamped = join_with(&[("created_ts", Value::Null)]);
+
+        let first = translate_values(&[("a", NOW - 60_000, unstamped.clone())], NOW)
+            .pop()
+            .expect("live");
+        let refreshed = translate_values(&[("a", NOW - 1_000, unstamped)], NOW)
+            .pop()
+            .expect("live");
+
+        // Same participation by every other measure.
+        assert_eq!(
+            first.content["member"]["id"],
+            refreshed.content["member"]["id"]
+        );
+        // But nothing here can say so, so they are told apart.
+        assert_ne!(first.content["created_ts"], refreshed.content["created_ts"]);
+        assert_eq!(first.content["created_ts"], NOW - 60_000);
+        assert_eq!(refreshed.content["created_ts"], NOW - 1_000);
+    }
+
     #[test]
     fn the_membership_id_falls_back_to_user_and_device() {
         let membership = translate_values(
